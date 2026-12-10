@@ -123,7 +123,7 @@ constexpr const char* modelExecutionColumns =
     "cost_micros,latency_ms,error_code,error_message,created_at_ms,started_at_ms,finished_at_ms,"
     "cost_price_known,cache_creation_input_tokens,cache_read_input_tokens,"
     "cache_creation_duration_partition_known,cache_creation_five_minute_input_tokens,"
-    "cache_creation_one_hour_input_tokens";
+    "cache_creation_one_hour_input_tokens,unrecorded_usage_turns,price_declaration";
 
 common::Result<ModelExecution> readModelExecution(sqlite3_stmt* statement)
 {
@@ -177,6 +177,37 @@ common::Result<ModelExecution> readModelExecution(sqlite3_stmt* statement)
     value.cacheCreationDuration.known = durationKnown != 0;
     value.cacheCreationDuration.fiveMinuteTokens = static_cast<std::uint64_t>(fiveMinute);
     value.cacheCreationDuration.oneHourTokens = static_cast<std::uint64_t>(oneHour);
+    // L4-h B1: the gap counter is read strictly - an INTEGER, never negative (the CHECK of step 77 says the same; this guards a database
+    // written by anything else). Old rows hold the column default 0, which says only that no gap was RECORDED.
+    if (sqlite3_column_type(statement, 30) != SQLITE_INTEGER) {
+        return common::Result<ModelExecution>::failure(error(
+            "persistence.invalid_data", "Model execution contains a non-integer unrecorded-usage count"));
+    }
+    const std::int64_t unrecordedUsageTurns = sqlite3_column_int64(statement, 30);
+    if (unrecordedUsageTurns < 0) {
+        return common::Result<ModelExecution>::failure(error(
+            "persistence.invalid_data", "Model execution contains a negative unrecorded-usage count"));
+    }
+    value.unrecordedUsageTurns = static_cast<std::uint64_t>(unrecordedUsageTurns);
+    // L2-1: the declaration of the Model copy this row was priced from, read strictly (TEXT, one of the two closed spellings, byte for
+    // byte). Rows from before step 78 hold the default 'unspecified'; an unknown value fails the read, it is never turned into either.
+    if (sqlite3_column_type(statement, 31) != SQLITE_TEXT) {
+        return common::Result<ModelExecution>::failure(error(
+            "persistence.invalid_data", "Model execution contains a non-text price declaration"));
+    }
+    {
+        const unsigned char* declarationText = sqlite3_column_text(statement, 31);
+        const int declarationBytes = sqlite3_column_bytes(statement, 31);
+        const auto declaration = declarationBytes >= 0 && (declarationBytes == 0 || declarationText != nullptr)
+            ? application::parseModelPriceDeclarationToken(std::string_view(
+                  reinterpret_cast<const char*>(declarationText), static_cast<std::size_t>(declarationBytes)))
+            : std::nullopt;
+        if (!declaration.has_value()) {
+            return common::Result<ModelExecution>::failure(error(
+                "persistence.invalid_data", "Model execution contains an unknown price declaration"));
+        }
+        value.priceDeclaration = *declaration;
+    }
     if (checkCacheCreationDurationUsage(
             value.cacheCreationInputTokens,
             value.cacheCreationDuration)
@@ -235,7 +266,9 @@ common::Result<void> bindModelExecutionFields(sqlite3* handle, sqlite3_stmt* sta
         bindUnsigned(handle, statement, first + 27,
             value.cacheCreationDuration.fiveMinuteTokens),
         bindUnsigned(handle, statement, first + 28,
-            value.cacheCreationDuration.oneHourTokens)};
+            value.cacheCreationDuration.oneHourTokens),
+        bindUnsigned(handle, statement, first + 29, value.unrecordedUsageTurns),
+        bindText(handle, statement, first + 30, std::string(application::modelPriceDeclarationToken(value.priceDeclaration)))};
     for (const auto& binding : bindings) if (!binding.success()) return binding;
     return common::Result<void>::ok();
 }
@@ -271,7 +304,7 @@ common::Result<ModelExecution> SqliteModelExecutionRepository::insertExecution(M
     std::lock_guard lock(database_->impl_->mutex);
     sqlite3* handle = database_->impl_->handle;
     Statement statement;
-    const auto prepared = prepare(handle, "INSERT INTO model_executions (id,source_type,source_id,project_id,provider_id,model_id,role,position,attempt,status,request_hash,context_hash,output_artifact_id,output_content,output_preview,input_tokens,output_tokens,cost_micros,latency_ms,error_code,error_message,created_at_ms,started_at_ms,finished_at_ms,cost_price_known,cache_creation_input_tokens,cache_read_input_tokens,cache_creation_duration_partition_known,cache_creation_five_minute_input_tokens,cache_creation_one_hour_input_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);", statement);
+    const auto prepared = prepare(handle, "INSERT INTO model_executions (id,source_type,source_id,project_id,provider_id,model_id,role,position,attempt,status,request_hash,context_hash,output_artifact_id,output_content,output_preview,input_tokens,output_tokens,cost_micros,latency_ms,error_code,error_message,created_at_ms,started_at_ms,finished_at_ms,cost_price_known,cache_creation_input_tokens,cache_read_input_tokens,cache_creation_duration_partition_known,cache_creation_five_minute_input_tokens,cache_creation_one_hour_input_tokens,unrecorded_usage_turns,price_declaration) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);", statement);
     if (!prepared.success()) return common::Result<ModelExecution>::failure(*prepared.error());
     auto idBound = bindText(handle, statement.get(), 1, value.id);
     if (!idBound.success()) return common::Result<ModelExecution>::failure(*idBound.error());
@@ -287,11 +320,11 @@ common::Result<ModelExecution> SqliteModelExecutionRepository::updateExecution(M
     std::lock_guard lock(database_->impl_->mutex);
     sqlite3* handle = database_->impl_->handle;
     Statement statement;
-    const auto prepared = prepare(handle, "UPDATE model_executions SET source_type=?,source_id=?,project_id=?,provider_id=?,model_id=?,role=?,position=?,attempt=?,status=?,request_hash=?,context_hash=?,output_artifact_id=?,output_content=?,output_preview=?,input_tokens=?,output_tokens=?,cost_micros=?,latency_ms=?,error_code=?,error_message=?,created_at_ms=?,started_at_ms=?,finished_at_ms=?,cost_price_known=?,cache_creation_input_tokens=?,cache_read_input_tokens=?,cache_creation_duration_partition_known=?,cache_creation_five_minute_input_tokens=?,cache_creation_one_hour_input_tokens=? WHERE id=?;", statement);
+    const auto prepared = prepare(handle, "UPDATE model_executions SET source_type=?,source_id=?,project_id=?,provider_id=?,model_id=?,role=?,position=?,attempt=?,status=?,request_hash=?,context_hash=?,output_artifact_id=?,output_content=?,output_preview=?,input_tokens=?,output_tokens=?,cost_micros=?,latency_ms=?,error_code=?,error_message=?,created_at_ms=?,started_at_ms=?,finished_at_ms=?,cost_price_known=?,cache_creation_input_tokens=?,cache_read_input_tokens=?,cache_creation_duration_partition_known=?,cache_creation_five_minute_input_tokens=?,cache_creation_one_hour_input_tokens=?,unrecorded_usage_turns=?,price_declaration=? WHERE id=?;", statement);
     if (!prepared.success()) return common::Result<ModelExecution>::failure(*prepared.error());
     auto fieldsBound = bindModelExecutionFields(handle, statement.get(), value, 1);
     if (!fieldsBound.success()) return common::Result<ModelExecution>::failure(*fieldsBound.error());
-    auto idBound = bindText(handle, statement.get(), 30, value.id);
+    auto idBound = bindText(handle, statement.get(), 32, value.id);
     if (!idBound.success()) return common::Result<ModelExecution>::failure(*idBound.error());
     if (sqlite3_step(statement.get()) != SQLITE_DONE)
         return common::Result<ModelExecution>::failure(databaseError(handle, "persistence.write_failed", "Could not update model execution"));

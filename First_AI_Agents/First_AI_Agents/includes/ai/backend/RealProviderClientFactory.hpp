@@ -6,6 +6,10 @@
 
 #include <memory>
 
+namespace ai::http {
+class RequestSlotRegistry;
+}
+
 namespace ai::backend {
 
 /**
@@ -29,6 +33,13 @@ public:
         application::ICredentialStore& credentials,
         application::IProviderRepository& providers);
 
+    // P2-1: with ONE shared request-slot registry (null = none, exactly the constructor above). The local / openai_compatible clients
+    // then hold a slot of "loopback:<effective port>" for exactly one HTTP send per generation. openai / anthropic are never gated.
+    RealProviderClientFactory(
+        application::ICredentialStore& credentials,
+        application::IProviderRepository& providers,
+        std::shared_ptr<http::RequestSlotRegistry> requestSlots);
+
     common::Result<std::shared_ptr<application::IProviderClient>> clientFor(
         const application::ProviderId& providerId,
         const std::string& providerKind) override;
@@ -36,6 +47,7 @@ public:
 private:
     application::ICredentialStore& credentials_;
     application::IProviderRepository& providers_;
+    std::shared_ptr<http::RequestSlotRegistry> requestSlots_;
     // A fresh shared client is returned per resolution. Calls already in
     // flight retain their credential snapshot; the next resolution observes
     // a rotated credential without invalidating another thread's client.

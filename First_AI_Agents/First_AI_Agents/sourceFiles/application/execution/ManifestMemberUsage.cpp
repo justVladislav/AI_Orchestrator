@@ -48,13 +48,18 @@ const char* toString(ManifestUsagePriceState state) noexcept
 ManifestUsagePriceState ManifestUsageTotals::priceState() const noexcept
 {
     if (executions == 0) return ManifestUsagePriceState::None;
-    if (unknownPriceExecutions == 0) return ManifestUsagePriceState::Known;
+    // At least each single reason, so a total built with only the old counter keeps its previous meaning; a usage gap or a saturated
+    // counter is never a Known (complete) total.
+    std::uint64_t incomplete = unknownPriceExecutions;
+    if (unrecordedUsageExecutions > incomplete) incomplete = unrecordedUsageExecutions;
+    if (incompleteCostExecutions > incomplete) incomplete = incompleteCostExecutions;
+    if (incomplete == 0 && !saturated) return ManifestUsagePriceState::Known;
     // A model price was unset for a usage category of at least one execution. The recorded
     // costMicros then holds the part that WAS priced (CostBreakdown: a best-effort
     // underestimate), so a positive amount is shown as an incomplete estimate even when every
     // execution is unpriced - e.g. unset cache prices next to a set input/output price.
     if (costMicros > 0) return ManifestUsagePriceState::Partial;
-    if (unknownPriceExecutions < executions) return ManifestUsagePriceState::Partial;
+    if (incomplete < executions) return ManifestUsagePriceState::Partial;
     // Nothing was priced at all: there is no amount, and it is not zero.
     return ManifestUsagePriceState::Unknown;
 }
@@ -88,6 +93,12 @@ void ManifestUsageTotals::addExecution(const ModelExecution& execution) noexcept
     addSaturating(outputTokens, execution.outputTokens, saturated);
     addSaturating(costMicros, execution.costMicros, saturated);
     if (!execution.costPriceKnown) addSaturating(unknownPriceExecutions, 1, saturated);
+    const bool usageGap = execution.unrecordedUsageTurns > 0;
+    if (usageGap) {
+        addSaturating(unrecordedUsageExecutions, 1, saturated);
+        addSaturating(unrecordedUsageTurns, execution.unrecordedUsageTurns, saturated);
+    }
+    if (usageGap || !execution.costPriceKnown) addSaturating(incompleteCostExecutions, 1, saturated);
 }
 
 void ManifestUsageTotals::add(const ManifestUsageTotals& other) noexcept
@@ -103,6 +114,9 @@ void ManifestUsageTotals::add(const ManifestUsageTotals& other) noexcept
     addSaturating(outputTokens, other.outputTokens, saturated);
     addSaturating(costMicros, other.costMicros, saturated);
     addSaturating(unknownPriceExecutions, other.unknownPriceExecutions, saturated);
+    addSaturating(unrecordedUsageExecutions, other.unrecordedUsageExecutions, saturated);
+    addSaturating(unrecordedUsageTurns, other.unrecordedUsageTurns, saturated);
+    addSaturating(incompleteCostExecutions, other.incompleteCostExecutions, saturated);
     if (other.saturated) saturated = true;
 }
 
@@ -145,6 +159,11 @@ std::vector<std::string> usagePartitionMismatches(const ManifestUsageProjection&
     compareField(mismatches, "costMicros", partition.costMicros, run.costMicros);
     compareField(mismatches, "unknownPriceExecutions",
         partition.unknownPriceExecutions, run.unknownPriceExecutions);
+    compareField(mismatches, "unrecordedUsageExecutions",
+        partition.unrecordedUsageExecutions, run.unrecordedUsageExecutions);
+    compareField(mismatches, "unrecordedUsageTurns", partition.unrecordedUsageTurns, run.unrecordedUsageTurns);
+    compareField(mismatches, "incompleteCostExecutions",
+        partition.incompleteCostExecutions, run.incompleteCostExecutions);
     return mismatches;
 }
 
@@ -248,6 +267,8 @@ ManifestUsageProjection projectManifestMemberUsage(
     bool saturated = result.runTotal.saturated || result.unattributed.saturated
         || result.planning.saturated || result.integration.saturated;
     for (const auto& member : result.members) saturated = saturated || member.tasks.saturated;
+    // partitionExact is about ATTRIBUTION and is deliberately unchanged by saturation (a saturated counter is reported by the
+    // usage.counter_saturated diagnostic and by priceState() never being Known).
     if (saturated) {
         result.diagnostics.push_back(
             "usage.counter_saturated: a usage counter reached its ceiling; totals are lower bounds");

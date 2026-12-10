@@ -119,7 +119,13 @@ qt_add_qml_module(UI_AI_Orchestrator_Content
         pages/Providers/Providers_Objects/ProviderComboBox.qml
         pages/Providers/Providers_Objects/ProviderListPanel.qml
         pages/Providers/Providers_Objects/ProviderDetailsPanel.qml
+        pages/Providers/Providers_Objects/ProviderAddressHint.qml
+        pages/Providers/Providers_Objects/ProviderConnectionPanel.qml
+        pages/Providers/Providers_Objects/ProviderModelsBrowser.qml
+        pages/Providers/Providers_Objects/ProviderDiscoveryText.js
         pages/Providers/Providers_Objects/ProviderFormDialog.qml
+        pages/Providers/Providers_Objects/ModelAgentAdmissionPanel.qml
+        pages/Providers/Providers_Objects/LocalRequestLimitPanel.qml
         pages/Providers/Providers_Objects/ModelFormDialog.qml
         pages/Providers/Providers_Objects/ModelPricingDialog.qml
         pages/Providers/Providers_Objects/ModelCatalogDialog.qml

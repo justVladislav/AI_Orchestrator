@@ -1,6 +1,10 @@
 #include "SqliteSchema.hpp"
 #include "SqliteCompactionIntentMigration.hpp"
+#include "SqliteLocalRequestLimitMigration.hpp"
+#include "SqliteModelAgentAdmissionMigration.hpp"
 #include "SqlitePrimitives.hpp"
+#include "SqliteUnrecordedUsageMigration.hpp"
+#include "SqlitePriceDeclarationMigration.hpp"
 
 #include "ai/application/catalog/ProviderCatalogTypes.hpp"
 
@@ -4147,6 +4151,39 @@ COMMIT;
         // B3 phase I: the compaction intent table, its indexes and the guarded triggers on the compaction records. The whole step
         // (its own transaction, its object validation and its rollback) lives in SqliteCompactionIntentMigration.cpp.
         const auto migrated = applyCompactionIntentMigration(handle);
+        if (!migrated.success()) return common::Result<void>::failure(*migrated.error());
+    }
+
+    if (schemaVersion < 76) {
+        // L4-h A1: models.agent_tool_admission (the user's per-model permission for application-validated agent tools). The whole step (its
+        // own transaction, the refusal of a pre-existing column and its rollback) lives in SqliteModelAgentAdmissionMigration.cpp; no
+        // earlier step is touched and nothing is written to any existing row (the column default is the empty "not allowed").
+        const auto migrated = applyModelAgentAdmissionMigration(handle);
+        if (!migrated.success()) return common::Result<void>::failure(*migrated.error());
+    }
+
+    if (schemaVersion < 77) {
+        // L4-h B1: model_executions.unrecorded_usage_turns (how many provider turns of an execution may have been paid for without a usable
+        // usage). The whole step (its own transaction, the refusal of a foreign same-named column and its rollback) lives in
+        // SqliteUnrecordedUsageMigration.cpp; no earlier step is touched and no existing row changes (the default 0 records no gap).
+        const auto migrated = applyUnrecordedUsageMigration(handle);
+        if (!migrated.success()) return common::Result<void>::failure(*migrated.error());
+    }
+
+    if (schemaVersion < 78) {
+        // L2-1: models.price_declaration (the owner's declaration that a model's API price is zero) and model_executions.price_declaration
+        // (the declaration of the Model copy a row was priced from). The whole step - ONE transaction over both tables, the refusal of a
+        // foreign same-named column and its rollback - lives in SqlitePriceDeclarationMigration.cpp; no earlier step is touched and no
+        // existing row changes (the default 'unspecified' declares nothing: a zero rate stays "not entered").
+        const auto migrated = applyPriceDeclarationMigration(handle);
+        if (!migrated.success()) return common::Result<void>::failure(*migrated.error());
+    }
+
+    if (schemaVersion < 79) {
+        // P2-1: the table of the owner's per-resource limits of simultaneous local generation requests (local_request_limits). The whole step
+        // - ONE transaction, the refusal of any foreign object of that name, the acceptance of an exact earlier copy of its own table and the
+        // rollback - lives in SqliteLocalRequestLimitMigration.cpp; no earlier step is touched and no row is written (an empty table is "no limit").
+        const auto migrated = applyLocalRequestLimitMigration(handle);
         if (!migrated.success()) return common::Result<void>::failure(*migrated.error());
     }
 

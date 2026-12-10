@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -506,8 +507,131 @@ void testTheLedgerPartOfEveryLevelIsExactlyWhatTheAnalyticsServiceReturned()
 
 } // namespace
 
+// ---- L4-h B2 (T6): a usage gap of the LEDGER next to a known compaction sum --------------------------------------------------------------
+ModelExecution gapLedgerRow(const char* id, const char* provider, const char* model, std::uint64_t cost, bool priceKnown, std::uint64_t lostTurns,
+    int seconds)
+{
+    auto execution = ledgerRow(id, "p", provider, model, 10, 10, cost, priceKnown, seconds);
+    execution.unrecordedUsageTurns = lostTurns;
+    return execution;
+}
+
+void testALedgerUsageGapIsNeverHiddenByAKnownCompactionAndStaysSeparateFromThePrice()
+{
+    // (a) a known compaction + a gapped ledger row with a KNOWN stored price: partial and incomplete, price-only count stays 0
+    Fixture withGap;
+    require(withGap.catalog.insert(catalogModel("m", "prov")).success(), "seed the catalog");
+    addLedger(withGap, gapLedgerRow("e1", "prov", "m", 40, true, 2, 1));
+    withGap.compactions.records = {compactionRecord("c1", "p", "prov", "m", true, 60, 5, 5, S::Completed, 1)};
+    const auto gap = costOf(withGap);
+    require(gap.totals.usageIncomplete() && gap.totals.unrecordedUsageExecutionCount() == 1 && gap.totals.unrecordedUsageTurns() == 2,
+        "T6 (a): the ledger gap is reported");
+    require(gap.totals.incompletePriceCount() == 0 && gap.totals.incompleteCostCount() == 1,
+        "T6 (a): incompletePriceCount stays price-only (0) while the combined incompleteness is 1");
+    require(gap.totals.priceState() == P::Partial && gap.totals.costMicros() == 100,
+        "T6 (a): a known compaction sum does not hide a ledger gap: partial, recorded 40 + 60");
+    require(gap.providers.size() == 1 && gap.providers[0].totals.usageIncomplete() && gap.providers[0].models.size() == 1
+            && gap.providers[0].models[0].totals.usageIncomplete() && gap.providers[0].models[0].totals.priceState() == P::Partial,
+        "T6 (a): provider and model rows carry the gap and the state");
+    // the compaction coverage is a SEPARATE statement: the same compactions without any ledger gap give the same coverage observation
+    Fixture withoutGap;
+    require(withoutGap.catalog.insert(catalogModel("m", "prov")).success(), "seed the catalog");
+    addLedger(withoutGap, ledgerRow("e1", "p", "prov", "m", 10, 10, 40, true, 1));
+    withoutGap.compactions.records = {compactionRecord("c1", "p", "prov", "m", true, 60, 5, 5, S::Completed, 1)};
+    const auto clean = costOf(withoutGap);
+    require(clean.compactionCoverage.state == gap.compactionCoverage.state
+            && clean.compactionCoverage.openOperations == gap.compactionCoverage.openOperations
+            && clean.compactionCoverage.unresolvedOperations == gap.compactionCoverage.unresolvedOperations,
+        "T6: the compaction coverage observation is not touched by a ledger gap");
+
+    // (b) only a known compaction: known and complete
+    Fixture compactionOnly;
+    require(compactionOnly.catalog.insert(catalogModel("m", "prov")).success(), "seed the catalog");
+    compactionOnly.compactions.records = {compactionRecord("c1", "p", "prov", "m", true, 60, 5, 5, S::Completed, 1)};
+    const auto only = costOf(compactionOnly);
+    require(only.totals.priceState() == P::Known && !only.totals.usageIncomplete() && only.totals.incompleteCostCount() == 0,
+        "T6 (b): a project of known compactions only is a known, complete total");
+
+    // (c) a price-only incomplete ledger row: the price is incomplete, there is no usage gap
+    Fixture priceOnly;
+    require(priceOnly.catalog.insert(catalogModel("m", "prov")).success(), "seed the catalog");
+    addLedger(priceOnly, ledgerRow("e1", "p", "prov", "m", 10, 10, 0, false, 1));
+    const auto price = costOf(priceOnly);
+    require(!price.totals.usageIncomplete() && price.totals.incompletePriceCount() == 1 && price.totals.incompleteCostCount() == 1
+            && price.totals.priceState() == P::Unknown,
+        "T6 (c): an unset price alone is not a usage gap");
+
+    // (d) a gapped ledger row whose price is ALSO unset counts once in the combined count
+    Fixture both;
+    require(both.catalog.insert(catalogModel("m", "prov")).success(), "seed the catalog");
+    addLedger(both, gapLedgerRow("e1", "prov", "m", 0, false, 1, 1));
+    const auto twice = costOf(both);
+    require(twice.totals.incompletePriceCount() == 1 && twice.totals.unrecordedUsageExecutionCount() == 1 && twice.totals.incompleteCostCount() == 1,
+        "T6 (d): both reasons on one row are ONE incomplete item");
+
+    // (e) a required read failure never yields a ledger-only result, gap or not
+    Fixture failing;
+    require(failing.catalog.insert(catalogModel("m", "prov")).success(), "seed the catalog");
+    addLedger(failing, gapLedgerRow("e1", "prov", "m", 40, true, 2, 1));
+    failing.compactions.listFailure = scripted("test.compaction_down");
+    const auto failed = failing.service.projectCost("p");
+    require(!failed.success() && failed.error()->code == "test.compaction_down", "T6 (e): the compaction read failure fails the whole result");
+}
+
+// ---- L4-h B2 follow-up R1: the NEW combined count saturates at the ceiling instead of wrapping --------------------------------------------
+// Synthetic boundary controls on the new composition only (ledger union + compaction partial + compaction unknown); no UINT64_MAX rows exist.
+ProjectCostAggregate boundaryAggregate(std::uint64_t ledgerIncomplete, std::uint64_t partial, std::uint64_t unknown)
+{
+    ProjectCostAggregate aggregate;
+    aggregate.ledger.executionCount = 1;
+    aggregate.ledger.incompleteCostExecutionCount = ledgerIncomplete;
+    aggregate.compaction.partialCount = partial;
+    aggregate.compaction.unknownCount = unknown;
+    return aggregate;
+}
+
+void requireCount(const ProjectCostAggregate& aggregate, std::uint64_t expected, const char* what)
+{
+    const std::uint64_t actual = aggregate.incompleteCostCount();
+    require(actual == expected, std::string("R1 ") + what + ": incompleteCostCount() actual=" + std::to_string(actual) + " expected="
+        + std::to_string(expected));
+}
+
+void testTheCombinedIncompleteCountSaturatesAtTheCeilingInsteadOfWrapping()
+{
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+    requireCount(boundaryAggregate(0, 0, 0), 0, "all zero");
+    requireCount(boundaryAggregate(kMax - 1, 1, 0), kMax, "MAX-1 + 1 + 0 lands exactly on MAX");
+    requireCount(boundaryAggregate(kMax, 1, 0), kMax, "MAX + 1 + 0 stays at MAX (no wrap to 0)");
+    requireCount(boundaryAggregate(kMax - 1, 1, 1), kMax, "MAX-1 + 1 + 1 stays at MAX (no wrap to 0)");
+    // the flag tells the exact landing on MAX (no overflow) from one more (overflow)
+    const auto flagOf = [](const ProjectCostAggregate& aggregate) { return aggregate.usageCountersSaturated(); };
+    require(!flagOf(boundaryAggregate(0, 0, 0)), "R1 flag: all zero is not saturated");
+    require(!flagOf(boundaryAggregate(kMax - 1, 1, 0)), "R1 flag: MAX-1 + 1 + 0 lands exactly on MAX and is NOT an overflow");
+    require(flagOf(boundaryAggregate(kMax, 1, 0)), "R1 flag: MAX + 1 + 0 overflows");
+    require(flagOf(boundaryAggregate(kMax - 1, 1, 1)), "R1 flag: MAX-1 + 1 + 1 overflows on the second addition");
+    require(!flagOf(boundaryAggregate(kMax, 0, 0)), "R1 flag: MAX + 0 + 0 is exactly MAX, not an overflow");
+    // an overflow raised by the ledger's own counters stays visible next to a small combined count
+    auto ledgerFlag = boundaryAggregate(1, 0, 0);
+    ledgerFlag.ledger.usageCountersSaturated = true;
+    require(flagOf(ledgerFlag) && ledgerFlag.incompleteCostCount() == 1, "R1 flag: an incoming ledger saturation is kept with a small sum");
+    // the flag is about the counters: it is neither a ledger gap nor an unset price
+    require(flagOf(boundaryAggregate(kMax, 1, 0)) && !boundaryAggregate(kMax, 1, 0).usageIncomplete()
+            && boundaryAggregate(kMax, 1, 0).incompletePriceCount() == 1,
+        "R1 flag: a combined overflow does not claim a missed provider turn");
+    // a wrapped count must never turn an incomplete composition into a known total
+    for (const auto& aggregate : {boundaryAggregate(kMax, 1, 0), boundaryAggregate(kMax - 1, 1, 1), ledgerFlag}) {
+        require(aggregate.priceState() != P::Known, "R1: a saturated composition is never a known total");
+    }
+    require(boundaryAggregate(kMax, 1, 0).priceState() != P::Known,
+        "R1 MAX + 1 + 0: priceState() must not be known (actual=" + std::to_string(static_cast<int>(boundaryAggregate(kMax, 1, 0).priceState()))
+        + ")");
+}
+
 int runProjectCostTests()
 {
+    testTheCombinedIncompleteCountSaturatesAtTheCeilingInsteadOfWrapping();
+    testALedgerUsageGapIsNeverHiddenByAKnownCompactionAndStaysSeparateFromThePrice();
     testEverySevenStoredShapeIsClassifiedByTheAcceptedFunctionWithoutAUsageFilter();
     testThePriceStateAlgebraMatchesTheNormativeTable();
     testTheCombinedAlgebraEqualsTheLedgerSemanticsWhenThereIsNoCompaction();

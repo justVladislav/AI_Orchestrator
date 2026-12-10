@@ -1,4 +1,5 @@
 #include "ai/application/execution/ExecutionManifestPlanner.hpp"
+#include "ai/application/agents/AgentRequestSizeAdvisory.hpp"
 #include "FailableTurnSessionRepository.hpp"
 #include "ai/application/execution/ExecutionManifestDraftParser.hpp"
 #include "ai/application/execution/ExecutionManifestExecutionCapacity.hpp"
@@ -45,18 +46,58 @@ struct SessionLog {
     std::vector<ProviderAgentSessionRequest> requests;
     std::vector<std::vector<AgentToolResult>> submittedResults;
     std::vector<std::optional<NextTurnToolPolicy>> nextTurnPolicies;
+    // L4-h B1: how many times the Planner asked a session for its failed-turn facts.
+    std::size_t takeCalls {0};
+    // D3-2: how many times the Planner took a REQUEST-SIZE fact, and the order of the two getters ('S' = size fact, 'F' = failed-turn facts).
+    std::size_t sizeTakeCalls {0};
+    std::string order;
 };
 
 class ScriptedSession final : public IProviderAgentSession {
 public:
     SessionLog* log {nullptr};
     std::queue<common::Result<ProviderAgentTurnResponse>> responses;
+    // L4-h B1: the facts left behind by each scripted FAILURE, in order (a failure with nothing queued leaves {} = Unspecified), and facts
+    // that were already pending before any call (a stale set the Planner must never take for a call it did not make).
+    std::queue<FailedTurnFacts> failureFacts;
+    std::optional<FailedTurnFacts> pending;
+
+    std::function<void()> takeCallHook;   // runs when the facts are asked for (arms a failure of the settlement's own write)
+
+    // D3-2: the numeric size facts the adapter would report for each real call, one entry per call in order (an empty queue = the default
+    // "unavailable", like an adapter that reports nothing); pendingSize is what the next take returns. Independent of the failed-turn facts.
+    std::queue<RequestSizeFacts> sizeFacts;
+    std::optional<RequestSizeFacts> pendingSize;
+
+    RequestSizeFacts takeRequestSizeFacts() noexcept override
+    {
+        if (log != nullptr) {
+            ++log->sizeTakeCalls;
+            log->order.push_back('S');
+        }
+        RequestSizeFacts taken = pendingSize.value_or(RequestSizeFacts {});
+        pendingSize.reset();
+        return taken;
+    }
+
+    FailedTurnFacts takeFailedTurnFacts() noexcept override
+    {
+        if (takeCallHook) takeCallHook();
+        if (log != nullptr) {
+            ++log->takeCalls;
+            log->order.push_back('F');
+        }
+        FailedTurnFacts taken = pending.value_or(FailedTurnFacts {});
+        pending.reset();
+        return taken;
+    }
 
     common::Result<ProviderAgentTurnResponse> beginSession(
         const ProviderAgentSessionRequest& request,
         std::stop_token) override
     {
         log->requests.push_back(request);
+        armSize();
         return next();
     }
 
@@ -67,10 +108,18 @@ public:
     {
         log->submittedResults.push_back(std::move(results));
         log->nextTurnPolicies.push_back(std::move(nextTurnPolicy));
+        armSize();
         return next();
     }
 
 private:
+    // Like the real adapter: every call replaces the previous size fact (a call without a scripted fact leaves "unavailable").
+    void armSize()
+    {
+        pendingSize = sizeFacts.empty() ? RequestSizeFacts {} : sizeFacts.front();
+        if (!sizeFacts.empty()) sizeFacts.pop();
+    }
+
     common::Result<ProviderAgentTurnResponse> next()
     {
         if (responses.empty()) {
@@ -79,6 +128,10 @@ private:
         }
         auto result = std::move(responses.front());
         responses.pop();
+        if (!result.success() && !failureFacts.empty()) {
+            pending = std::move(failureFacts.front());
+            failureFacts.pop();
+        }
         return result;
     }
 };
@@ -88,10 +141,46 @@ public:
     SessionLog log;
     std::queue<std::unique_ptr<ScriptedSession>> sessions;
     std::size_t createCalls {0};
+    // L4-h A2: the production Planner asks for a session FOR a model identity (the three-argument overload); both overloads count in
+    // createCalls so every existing expectation keeps its meaning.
+    std::size_t twoArgumentCalls {0};
+    std::vector<AgentSessionModelRef> requestedRefs;
 
     common::Result<std::unique_ptr<IProviderAgentSession>> createSession(
-        const ProviderId&,
-        const std::string&) override
+        const ProviderId& providerId,
+        const std::string& kind) override
+    {
+        ++twoArgumentCalls;
+        return create(providerId, kind);
+    }
+
+    common::Result<std::unique_ptr<IProviderAgentSession>> createSession(
+        const ProviderId& providerId,
+        const std::string& kind,
+        const AgentSessionModelRef& modelRef) override
+    {
+        requestedRefs.push_back(modelRef);
+        return create(providerId, kind);
+    }
+
+    // A2: every session was asked for with the model reference of the request it was then begun with (the Planner repair and the primary
+    // alike), and none through the two-argument overload.
+    void requireRefsEqualBeginRequests(std::size_t expected) const
+    {
+        require(twoArgumentCalls == 0, "The Planner must not create a session through the two-argument overload");
+        require(requestedRefs.size() == expected && log.requests.size() == expected,
+            "Every Planner session must be asked for with a model reference and then begun once");
+        for (std::size_t i = 0; i < expected; ++i) {
+            require(requestedRefs[i].providerId == log.requests[i].providerId && requestedRefs[i].modelId == log.requests[i].modelId
+                    && requestedRefs[i].apiModelId == log.requests[i].apiModelId,
+                "A Planner session was created for another identity than its beginSession request");
+            require(!requestedRefs[i].providerId.empty() && !requestedRefs[i].modelId.empty() && !requestedRefs[i].apiModelId.empty(),
+                "The model reference of a Planner session must be complete");
+        }
+    }
+
+private:
+    common::Result<std::unique_ptr<IProviderAgentSession>> create(const ProviderId&, const std::string&)
     {
         ++createCalls;
         if (sessions.empty()) {
@@ -533,6 +622,173 @@ bool requestAdvertises(
         [&](const AgentToolDefinition& tool) { return tool.name == toolName; });
 }
 
+// ---- L4-h B1: the accounting of a failed Planner turn ------------------------------------------------------------------------------------------
+// A session failure after the request was handed over keeps what is known: a reported usage is counted ONCE (local outcome and the shared guard)
+// and audited as a content-free "refused" row; an unknown one is a gap (counted locally even without a guard); a provably unsent one only
+// releases the slot. Every expected number is a literal of the scripted facts.
+FailedTurnFacts maybeSent(std::optional<std::pair<std::uint64_t, std::uint64_t>> usage = std::nullopt)
+{
+    FailedTurnFacts facts;
+    facts.dispatch = TurnDispatch::MaybeSent;
+    if (usage.has_value()) {
+        facts.reportedUsage = ai::models::TokenUsage {};
+        facts.reportedUsage->inputTokens = usage->first;
+        facts.reportedUsage->outputTokens = usage->second;
+    }
+    return facts;
+}
+
+std::unique_ptr<ScriptedSession> failingSession(std::vector<ProviderAgentTurnResponse> turnsBefore, const std::string& code, FailedTurnFacts facts)
+{
+    auto session = std::make_unique<ScriptedSession>();
+    for (auto& turn : turnsBefore) session->responses.push(common::Result<ProviderAgentTurnResponse>::ok(std::move(turn)));
+    session->responses.push(common::Result<ProviderAgentTurnResponse>::failure({code, "scripted failure"}));
+    session->failureFacts.push(std::move(facts));
+    return session;
+}
+
+std::shared_ptr<ProviderSessionBudgetGuard> roomyGuard(std::size_t maxConcurrent = 1, ProviderSessionBudgetGuard::PersistUsage persist = {})
+{
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 24;
+    policy.maxInputTokens = 1'000'000;
+    policy.maxOutputTokens = 1'000'000;
+    return std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, std::move(persist), ProviderSessionBudgetGuard::Clock {}, maxConcurrent);
+}
+
+std::vector<AgentProviderTurn> auditedTurns(Fixture& fixture)
+{
+    const auto sessions = fixture.auditSessions.listForRun("planner-run");
+    require(sessions.success() && sessions.value().size() == 1, "The Planner opened exactly one audit session");
+    const auto turns = fixture.auditSessions.listTurns(sessions.value().front().sessionId);
+    require(turns.success(), "The audited turns were read");
+    return turns.value();
+}
+
+void testB1KnownUsageOfARefusedPlannerTurnIsCountedOnceAndAudited()
+{
+    Fixture fixture;
+    fixture.sessionFactory.sessions.push(failingSession({}, "agent_session.tool_policy_violation", maybeSent(std::make_pair<std::uint64_t, std::uint64_t>(37, 11))));
+    const auto guard = roomyGuard();
+    auto plannerRequest = request();
+    plannerRequest.providerBudgetGuard = guard;
+    const auto outcome = fixture.planner.plan(plannerRequest, {});
+    require(!outcome.success && outcome.errorCode == "agent_session.tool_policy_violation", "The session's own failure code is kept");
+    require(fixture.sessionFactory.createCalls == 1 && outcome.repairAttempts == 0, "One session, no repair after a session failure");
+    require(outcome.usage.inputTokens == 37 && outcome.usage.outputTokens == 11 && outcome.unrecordedUsageTurns == 0,
+        "The outcome carries the reported 37/11 and no gap");
+    const auto usage = guard->usage();
+    require(usage.inputTokens == 37 && usage.outputTokens == 11 && usage.turnsCompleted == 1 && usage.usageAuthoritative && usage.unrecordedUsageTurns == 0 && usage.stopCode.empty(),
+        "The shared guard counted the turn once: 37/11, one completed turn, still authoritative");
+    require(fixture.sessionFactory.log.takeCalls == 1, "The facts were taken exactly once");
+    const auto turns = auditedTurns(fixture);
+    require(turns.size() == 1 && turns[0].finishReason == "refused" && turns[0].callCount == 0 && turns[0].inputTokens == 37 && turns[0].outputTokens == 11,
+        "One audit row: 'refused', no calls, the known 37/11");
+    require(outcome.totalTurns == 1, "The refused turn is a counted turn");
+}
+
+void testB1UnknownUsageIsAGapWithAndWithoutAGuard()
+{
+    {   // without a shared guard: the gap is still counted locally
+        Fixture fixture;
+        fixture.sessionFactory.sessions.push(failingSession({}, "provider.timeout", maybeSent()));
+        const auto outcome = fixture.planner.plan(request(), {});
+        require(!outcome.success && outcome.errorCode == "provider.timeout", "The session's own code is kept");
+        require(outcome.unrecordedUsageTurns == 1 && outcome.usage.inputTokens == 0 && outcome.usage.outputTokens == 0, "One gap, no invented tokens");
+        require(auditedTurns(fixture).empty(), "No fictitious audit row with known zeros for an unknown spend");
+    }
+    {   // with a guard
+        Fixture fixture;
+        fixture.sessionFactory.sessions.push(failingSession({}, "provider.timeout", maybeSent()));
+        const auto guard = roomyGuard();
+        auto plannerRequest = request();
+        plannerRequest.providerBudgetGuard = guard;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        const auto usage = guard->usage();
+        require(outcome.unrecordedUsageTurns == 1 && usage.unrecordedUsageTurns == 1 && !usage.usageAuthoritative && usage.turnsCompleted == 0 && usage.inputTokens == 0,
+            "The guard records ONE unrecorded turn, is no longer authoritative and counted no tokens");
+    }
+}
+
+void testB1AnUnknownSubmitFailureIsOneGapNotTwo()
+{
+    Fixture fixture;
+    fixture.sessionFactory.sessions.push(failingSession(
+        {toolTurn(0, "inspect-0", "workspace_read_file", R"({"path":"README.md"})")}, "provider.timeout", maybeSent()));
+    const auto guard = roomyGuard();
+    auto plannerRequest = request();
+    plannerRequest.providerBudgetGuard = guard;
+    const auto outcome = fixture.planner.plan(plannerRequest, {});
+    require(!outcome.success && outcome.errorCode == "provider.timeout", "The failing second turn keeps its code");
+    require(outcome.unrecordedUsageTurns == 1 && guard->usage().unrecordedUsageTurns == 1, "The second turn is ONE gap in the outcome and in the guard");
+    require(outcome.usage.inputTokens == 7 && outcome.usage.outputTokens == 3 && guard->usage().turnsCompleted == 1 && guard->usage().inputTokens == 7,
+        "Only the first turn's 7/3 is counted");
+    require(fixture.sessionFactory.log.takeCalls == 1, "The facts were taken once, for the one failed call");
+}
+
+void testB1ARepairKeepsThePrimaryNumbersAndAddsItsOwn()
+{
+    {   // the repair session fails with a KNOWN usage: primary 7/3 + repair 21/4, no gap
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, "{not-json")});
+        fixture.sessionFactory.sessions.push(failingSession({}, "agent_session.tool_policy_violation", maybeSent(std::make_pair<std::uint64_t, std::uint64_t>(21, 4))));
+        const auto guard = roomyGuard();
+        auto plannerRequest = request();
+        plannerRequest.providerBudgetGuard = guard;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        require(!outcome.success && outcome.repairAttempts == 1 && fixture.sessionFactory.createCalls == 2, "A repair session was opened and failed");
+        require(outcome.usage.inputTokens == 28 && outcome.usage.outputTokens == 7 && outcome.unrecordedUsageTurns == 0, "28/7 = 7/3 + 21/4, no gap");
+        require(guard->usage().inputTokens == 28 && guard->usage().outputTokens == 7, "The guard agrees");
+        const auto turns = auditedTurns(fixture);
+        require(turns.size() == 2 && turns[1].finishReason == "refused" && turns[1].turnIndex == 1, "The refused turn follows the primary row with a monotonic index");
+    }
+    {   // the repair session fails with an UNKNOWN usage: primary numbers stay, ONE gap
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, "{not-json")});
+        fixture.sessionFactory.sessions.push(failingSession({}, "provider.timeout", maybeSent()));
+        const auto outcome = fixture.planner.plan(request(), {});
+        require(outcome.repairAttempts == 1 && outcome.usage.inputTokens == 7 && outcome.usage.outputTokens == 3 && outcome.unrecordedUsageTurns == 1,
+            "The primary 7/3 is kept and the repair's unknown turn is one gap");
+    }
+}
+
+void testB1AGuardRefusalOwnsNoSlotAndTakesNoFacts()
+{
+    Fixture fixture;
+    auto session = std::make_unique<ScriptedSession>();
+    session->pending = maybeSent(std::make_pair<std::uint64_t, std::uint64_t>(99, 99));   // stale facts that belong to no call of this Planner
+    fixture.sessionFactory.sessions.push(std::move(session));
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 1;
+    auto guard = std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, ProviderSessionBudgetGuard::PersistUsage {},
+        ProviderSessionBudgetGuard::Clock {}, 2);
+    require(guard->beginProviderTurn().success(), "Another worker holds the only turn (and one of two slots)");
+    auto plannerRequest = request();
+    plannerRequest.providerBudgetGuard = guard;
+    const auto outcome = fixture.planner.plan(plannerRequest, {});
+    require(!outcome.success, "The Planner's admission is refused by the guard");
+    require(fixture.sessionFactory.log.takeCalls == 0, "No session call happened, so no facts were taken");
+    require(outcome.unrecordedUsageTurns == 0 && outcome.usage.inputTokens == 0, "Nothing of the stale facts reached the outcome");
+    require(guard->usage().unrecordedUsageTurns == 0 && guard->usage().inputTokens == 0, "...or the guard");
+}
+
+void testB1APersistenceFailureOfTheSettlementReplacesTheSessionCode()
+{
+    Fixture fixture;
+    fixture.sessionFactory.sessions.push(failingSession({}, "provider.timeout", maybeSent()));
+    bool failing = false;
+    const auto guard = roomyGuard(1, [&](const ProviderExecutionBudgetUsage&) {
+        return failing ? common::Result<void>::failure({"persistence.write_failed", "disk"}) : common::Result<void>::ok();
+    });
+    // the admission persists the started turn; arm the failure only for the settlement's own write
+    fixture.sessionFactory.sessions.front()->takeCallHook = [&] { failing = true; };
+    auto plannerRequest = request();
+    plannerRequest.providerBudgetGuard = guard;
+    const auto outcome = fixture.planner.plan(plannerRequest, {});
+    require(!outcome.success && outcome.errorCode == "provider_budget.persistence_failed", "A new persistence failure outranks the session's own code");
+    require(outcome.unrecordedUsageTurns == 1, "The local gap survives the failed write");
+}
+
 void testValidPlanningUsesInspectOnlyToolsAndFreezesManifest()
 {
     Fixture fixture;
@@ -640,6 +896,8 @@ void testMalformedSubmissionGetsExactlyOneRepair()
     require(outcome.success, "Malformed first submission was not repaired");
     require(outcome.repairAttempts == 1 && fixture.sessionFactory.createCalls == 2,
         "Malformed submission did not use exactly one repair session");
+    // A2 sites 4 + 5 (Planner primary and Planner repair)
+    fixture.sessionFactory.requireRefsEqualBeginRequests(2);
     require(fixture.sessionFactory.log.requests[1].userContent.find("manifest.parse_error")
             != std::string::npos,
         "Repair prompt omitted the typed parse rejection");
@@ -1440,6 +1698,8 @@ void testDeferredReadConflictPassesWithoutRepairThroughPlan()
     require(outcome.repairAttempts == 0 && fixture.sessionFactory.createCalls == 1
             && outcome.primaryRejectionCode.empty() && outcome.primaryFindings.empty(),
         "No repair session may be spent on a deferred/read conflict");
+    // A2 site 4 (Planner primary)
+    fixture.sessionFactory.requireRefsEqualBeginRequests(1);
 
     std::vector<std::string> removed;
     for (const auto& line : outcome.normalizations) {
@@ -4894,9 +5154,313 @@ void testCapacityIsNotJudgedWithoutASharedGuard()
     }
 }
 
+// ---- D3-2: the Planner's information-only request-size advisory ---------------------------------------------------------------------------
+// The adapter reports the exact body length of each real call (numbers only); the Planner turns it into a bounded line per fresh session with the
+// accepted D3-1 helper. Every expected number is derived here from the scripted facts (window 1000, reserved output 200: Near from 800 tokens).
+constexpr std::uint64_t kD32Window = 1000;
+constexpr std::uint32_t kD32Output = 200;
+constexpr std::uint64_t kD32NearBytes = 1776;      // 8 + 592 = 600 input tokens + 200 reserved output = 800 = window - window / 5 (Near, boundary included)
+constexpr std::uint64_t kD32ExceedsBytes = 3000;   // 8 + 1000 = 1008 input tokens + 200 = 1208 > 1000 (Exceeds)
+const std::string kD32NearLiteral = "input ~600 tokens + reserved output 200 = 800 of 1000";
+const std::string kD32ExceedsLiteral = "input ~1008 tokens + reserved output 200 = 1208 of 1000";
+
+bool d32Has(const std::string& text, const std::string& part)
+{
+    return text.find(part) != std::string::npos;
+}
+
+RequestSizeFacts sizeFact(std::uint64_t bodyBytes)
+{
+    return RequestSizeFacts {true, bodyBytes, 0};
+}
+
+// What the accepted pure helper says for one reported request; the Planner only adds its short prefix.
+std::string expectedPlannerLine(std::size_t attempt, std::uint64_t bodyBytes, std::uint64_t output, std::uint64_t window)
+{
+    return "planner attempt " + std::to_string(attempt) + ": " + describeAgentRequestSize(assessAgentRequestSize(sizeFact(bodyBytes), output, window));
+}
+
+// The facts the adapter would report for the calls of the session that was added LAST, one per call in order.
+void armSizes(Fixture& fixture, const std::vector<RequestSizeFacts>& facts)
+{
+    for (const auto& fact : facts) fixture.sessionFactory.sessions.back()->sizeFacts.push(fact);
+}
+
+ExecutionManifestPlannerRequest localRequest(std::uint64_t window, std::uint32_t output, bool noChanges = false)
+{
+    auto value = noChanges ? noChangesRequest() : request();
+    value.providerKind = "local";
+    value.configuredContextWindowTokens = window;
+    value.sessionRequest.maxOutputTokens = output;
+    return value;
+}
+
+void testD32PlannerReportsEachRealCallWithItsActualOutputCeiling()
+{
+    {   // two real calls: the first is Near (the boundary), the second Exceeds -> two lines, in order, with the session's own prefix
+        Fixture fixture;
+        fixture.addSession({toolTurn(0, "read-1", "workspace_read_file", R"({"path":"README.md"})"), submitTurn(1, validManifest())});
+        armSizes(fixture, {sizeFact(kD32NearBytes), sizeFact(kD32ExceedsBytes)});
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output), {});
+        require(outcome.success && outcome.disposition == PlanningDisposition::ManifestReady && outcome.manifest.has_value(), "D3-2: the advisory changes no result");
+        require(outcome.diagnosticWarnings.size() == 2, "D3-2: one Near and one Exceeds line");
+        if (outcome.diagnosticWarnings.size() == 2) {
+            const auto& near_ = outcome.diagnosticWarnings[0];
+            const auto& exceeds = outcome.diagnosticWarnings[1];
+            require(near_ == expectedPlannerLine(1, kD32NearBytes, kD32Output, kD32Window) && exceeds == expectedPlannerLine(1, kD32ExceedsBytes, kD32Output, kD32Window),
+                "D3-2: the lines are the accepted helper's lines behind the prefix");
+            require(near_.rfind("planner attempt 1: Estimated request size is near the configured context window", 0) == 0 && d32Has(near_, kD32NearLiteral),
+                "D3-2: the first line is the Near line of the first session with the derived numbers");
+            require(exceeds.rfind("planner attempt 1: Estimated request size exceeds the configured context window", 0) == 0 && d32Has(exceeds, kD32ExceedsLiteral),
+                "D3-2: the second line is the Exceeds line of the same session with the derived numbers");
+            require(near_.size() <= 320 && exceeds.size() <= 320, "D3-2: every line stays within 320 bytes");
+            for (const auto& line : outcome.diagnosticWarnings)
+                require(!d32Has(line, "Split the implementation") && !d32Has(line, "README") && !d32Has(line, "planner-run") && !d32Has(line, "provider-1") && !d32Has(line, "test-model"),
+                    "D3-2: a line carries no prompt, path, id or model name");
+        }
+        require(fixture.sessionFactory.log.sizeTakeCalls == 2 && fixture.sessionFactory.log.takeCalls == 0, "D3-2: the size fact is taken once per real call, the failed-turn facts of a success are not asked for");
+        require(outcome.errorMessage.empty() && outcome.normalizations.empty() && outcome.repairAttempts == 0 && fixture.sessionFactory.createCalls == 1,
+            "D3-2: the warning is neither an error text, a normalization nor a reason for a repair");
+        require(outcome.usage.inputTokens == 14 && outcome.usage.outputTokens == 6 && outcome.totalTurns == 2 && outcome.totalToolCalls == 2, "D3-2: usage and counters are the scripted ones");
+    }
+    {   // the ceiling is the request's own maxOutputTokens: the same bytes are Within with 100 reserved, and 100 + 592 + 8 < 800 says nothing
+        Fixture fixture;
+        fixture.addSession({toolTurn(0, "read-1", "workspace_read_file", R"({"path":"README.md"})"), submitTurn(1, validManifest())});
+        armSizes(fixture, {sizeFact(kD32NearBytes), sizeFact(kD32NearBytes)});
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, 100), {});
+        require(outcome.success && outcome.diagnosticWarnings.empty() && fixture.sessionFactory.log.sizeTakeCalls == 2,
+            "D3-2: with 100 reserved output tokens the same request is Within the window and says nothing");
+    }
+}
+
+void testD32UnknownZeroWindowAndOtherKindsSayNothingButTheFactsAreConsumed()
+{
+    const auto runOnce = [](const std::string& kind, std::uint64_t window, bool withFacts) {
+        Fixture fixture;
+        fixture.addSession({toolTurn(0, "read-1", "workspace_read_file", R"({"path":"README.md"})"), submitTurn(1, validManifest())});
+        if (withFacts) armSizes(fixture, {sizeFact(kD32ExceedsBytes), sizeFact(kD32ExceedsBytes)});
+        auto plannerRequest = localRequest(window, kD32Output);
+        plannerRequest.providerKind = kind;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        require(outcome.success && outcome.disposition == PlanningDisposition::ManifestReady, "D3-2: the plan succeeds whatever the advisory says");
+        require(fixture.sessionFactory.log.sizeTakeCalls == 2, "D3-2: both calls consumed their size fact");
+        return outcome.diagnosticWarnings;
+    };
+    require(runOnce("local", 0, true).empty(), "D3-2: a window of 0 (not declared) gives no line and no default window");
+    require(runOnce("local", kD32Window, false).empty(), "D3-2: an adapter that reports nothing gives no line");
+    require(runOnce("openai", kD32Window, true).empty() && runOnce("anthropic", kD32Window, true).empty(), "D3-2: a cloud kind consumes the facts and gives no line");
+    require(runOnce("openai_compatible", kD32Window, true).size() == 1, "D3-2: openai_compatible is estimated like local (Exceeds twice is one line)");
+
+    {   // a refused admission makes no session call: nothing is read and a stale fact is never attributed to the attempt
+        Fixture fixture;
+        auto session = std::make_unique<ScriptedSession>();
+        session->pendingSize = sizeFact(kD32ExceedsBytes);
+        fixture.sessionFactory.sessions.push(std::move(session));
+        ProviderExecutionBudgetPolicy policy;
+        policy.maxTurns = 1;
+        auto guard = std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, ProviderSessionBudgetGuard::PersistUsage {}, ProviderSessionBudgetGuard::Clock {}, 2);
+        require(guard->beginProviderTurn().success(), "Another worker holds the only turn");
+        auto plannerRequest = localRequest(kD32Window, kD32Output);
+        plannerRequest.providerBudgetGuard = guard;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        require(!outcome.success && fixture.sessionFactory.log.sizeTakeCalls == 0 && fixture.sessionFactory.log.takeCalls == 0 && outcome.diagnosticWarnings.empty(),
+            "D3-2: a refused admission reads no size fact and reports no line");
+    }
+}
+
+void testD32TheSizeFactIsReadBeforeTheFailedSettlementWhichStaysUnchanged()
+{
+    {   // a failed first call with a REPORTED usage: the fact comes first ("S" before "F"), the settlement is exactly the B1 one
+        Fixture fixture;
+        fixture.sessionFactory.sessions.push(failingSession({}, "agent_session.tool_policy_violation", maybeSent(std::make_pair<std::uint64_t, std::uint64_t>(37, 11))));
+        armSizes(fixture, {sizeFact(kD32ExceedsBytes)});
+        const auto guard = roomyGuard();
+        auto plannerRequest = localRequest(kD32Window, kD32Output);
+        plannerRequest.providerBudgetGuard = guard;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        require(!outcome.success && outcome.errorCode == "agent_session.tool_policy_violation" && outcome.errorMessage == "scripted failure", "D3-2: the session's own failure is untouched");
+        require(outcome.usage.inputTokens == 37 && outcome.usage.outputTokens == 11 && outcome.unrecordedUsageTurns == 0 && guard->usage().inputTokens == 37 && guard->usage().turnsCompleted == 1,
+            "D3-2: the reported 37/11 is counted once in the outcome and in the guard");
+        require(fixture.sessionFactory.log.order == "SF" && fixture.sessionFactory.log.sizeTakeCalls == 1 && fixture.sessionFactory.log.takeCalls == 1,
+            "D3-2: the size fact is read BEFORE the failed-turn facts, each exactly once");
+        require(outcome.diagnosticWarnings.size() == 1 && outcome.diagnosticWarnings[0] == expectedPlannerLine(1, kD32ExceedsBytes, kD32Output, kD32Window),
+            "D3-2: the failed outcome still carries the request-size line");
+        require(auditedTurns(fixture).size() == 1, "D3-2: one refused audit row as before");
+    }
+    {   // an UNKNOWN usage: one gap exactly as before; a failing SECOND call reads the second fact, then the settlement
+        Fixture fixture;
+        fixture.sessionFactory.sessions.push(failingSession({toolTurn(0, "inspect-0", "workspace_read_file", R"({"path":"README.md"})")}, "provider.timeout", maybeSent()));
+        armSizes(fixture, {sizeFact(kD32NearBytes), sizeFact(kD32ExceedsBytes)});
+        const auto guard = roomyGuard();
+        auto plannerRequest = localRequest(kD32Window, kD32Output);
+        plannerRequest.providerBudgetGuard = guard;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        require(!outcome.success && outcome.errorCode == "provider.timeout" && outcome.unrecordedUsageTurns == 1 && guard->usage().unrecordedUsageTurns == 1
+                    && outcome.usage.inputTokens == 7 && outcome.usage.outputTokens == 3,
+            "D3-2: the unknown second turn is still ONE gap and only the first 7/3 is counted");
+        require(fixture.sessionFactory.log.order == "SSF", "D3-2: begin fact, submit fact, then the settlement of the failed submit");
+        require(outcome.diagnosticWarnings.size() == 2 && outcome.diagnosticWarnings[1] == expectedPlannerLine(1, kD32ExceedsBytes, kD32Output, kD32Window), "D3-2: both calls are reported");
+    }
+    {   // the lost-record text of the failed outcome and the output-cut details are kept; the warning never enters the message
+        Fixture fixture;
+        fixture.auditSessions.failTurnInserts = true;
+        ProviderAgentTurnResponse cut;
+        cut.turnIndex = 0;
+        cut.finishReason = ProviderAgentFinishReason::MaxOutputTokens;
+        cut.usage.inputTokens = 40;
+        cut.usage.outputTokens = 6000;
+        cut.diagnostics.requestedMaxOutputTokens = 64000;
+        cut.diagnostics.incompleteReason = "max_output_tokens";
+        fixture.addSession({std::move(cut)});
+        armSizes(fixture, {sizeFact(kD32ExceedsBytes)});
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output, true), {});
+        require(!outcome.success && outcome.errorCode == "provider.max_output_tokens" && d32Has(outcome.errorMessage, "requested limit 64000")
+                    && d32Has(outcome.errorMessage, "provider turn 0 record not stored (persistence.insert_failed)") && !d32Has(outcome.errorMessage, "Estimated request size"),
+            "D3-2: the cut details and the lost-record text are kept once and the warning is not in the message");
+        require(outcome.usage.inputTokens == 40 && outcome.usage.outputTokens == 6000 && outcome.diagnosticWarnings.size() == 1 && fixture.auditSessions.refusedTurnInserts == 1,
+            "D3-2: usage unchanged, one warning, one refused store attempt");
+    }
+}
+
+void testD32SeverityOnlyRisesInASessionAndEveryFreshSessionStartsOver()
+{
+    struct Observed {
+        bool success {false};
+        std::size_t repairAttempts {0};
+        std::size_t totalTurns {0};
+        std::size_t totalToolCalls {0};
+        std::uint64_t inputTokens {0};
+        std::uint64_t outputTokens {0};
+        std::string primary;
+        std::string last;
+        std::string errorCode;
+        std::size_t createCalls {0};
+        std::size_t requests {0};
+        std::vector<std::string> warnings;
+    };
+    const auto runScenario = [](bool withFacts) {
+        Fixture fixture;
+        fixture.addSession({toolTurn(0, "read-1", "workspace_read_file", R"({"path":"README.md"})"), toolTurn(1, "read-2", "workspace_read_file", R"({"path":"README.md"})"),
+            submitTurn(2, "{not-json")});
+        if (withFacts) armSizes(fixture, {sizeFact(kD32NearBytes), sizeFact(kD32ExceedsBytes), sizeFact(kD32NearBytes)});   // Near, Exceeds, then a smaller Near
+        fixture.addSession({submitTurn(0, validManifest())});
+        if (withFacts) armSizes(fixture, {sizeFact(kD32NearBytes)});   // the repair is a fresh session: its Near is reported again
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output), {});
+        Observed seen;
+        seen.success = outcome.success;
+        seen.repairAttempts = outcome.repairAttempts;
+        seen.totalTurns = outcome.totalTurns;
+        seen.totalToolCalls = outcome.totalToolCalls;
+        seen.inputTokens = outcome.usage.inputTokens;
+        seen.outputTokens = outcome.usage.outputTokens;
+        seen.primary = outcome.primaryRejectionCode;
+        seen.last = outcome.lastRejectionCode;
+        seen.errorCode = outcome.errorCode;
+        seen.createCalls = fixture.sessionFactory.createCalls;
+        seen.requests = fixture.sessionFactory.log.requests.size();
+        seen.warnings = outcome.diagnosticWarnings;
+        return seen;
+    };
+    const Observed with = runScenario(true);
+    const Observed without = runScenario(false);
+    require(with.success && with.repairAttempts == 1 && with.createCalls == 2 && with.primary == "manifest.parse_error", "D3-2: the scenario is a malformed primary repaired once");
+    require(with.success == without.success && with.repairAttempts == without.repairAttempts && with.totalTurns == without.totalTurns && with.totalToolCalls == without.totalToolCalls
+                && with.inputTokens == without.inputTokens && with.outputTokens == without.outputTokens && with.primary == without.primary && with.last == without.last
+                && with.errorCode == without.errorCode && with.createCalls == without.createCalls && with.requests == without.requests,
+        "D3-2: status, usage, counters, rejection codes, repair count and the number of sessions/requests are the same with and without the facts");
+    require(without.warnings.empty(), "D3-2: without facts there is nothing to say");
+    require(with.warnings.size() == 3, "D3-2: Near and Exceeds of the first session (the smaller Near after Exceeds is silent) and the repair's own Near");
+    if (with.warnings.size() == 3) {
+        require(with.warnings[0] == expectedPlannerLine(1, kD32NearBytes, kD32Output, kD32Window) && with.warnings[1] == expectedPlannerLine(1, kD32ExceedsBytes, kD32Output, kD32Window)
+                    && with.warnings[2] == expectedPlannerLine(2, kD32NearBytes, kD32Output, kD32Window),
+            "D3-2: the lines name attempt 1 (Near, Exceeds) and attempt 2 (Near)");
+    }
+}
+
+void testD32EveryFreshSessionOfTheIncidentChainHasItsOwnLine()
+{
+    Fixture fixture;
+    const auto invalidManifest = manifestJson({
+        taskJson("t1-repo-audit", "[]", ".", "inspect"),
+        taskJson("t3-cmake-registration", "[]", "src", "propose"),
+        taskJson("t4-verify-and-report", "[]", "src/app", "inspect")});
+    fixture.addSession({stopTurn(0)});
+    armSizes(fixture, {sizeFact(kD32NearBytes)});
+    fixture.addSession({submitTurn(0, invalidManifest)});
+    armSizes(fixture, {sizeFact(kD32NearBytes)});
+    fixture.addSession({toolTurn(0, "read-repair", "workspace_read_file", R"({"path":"README.md"})"), noChangesTurn(1, noChangesJson())});
+    armSizes(fixture, {sizeFact(kD32NearBytes), sizeFact(kD32NearBytes)});   // the same Near twice in the third session is one line
+
+    const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output, true), {});
+    require(outcome.success && outcome.disposition == PlanningDisposition::NoChangesNeeded && outcome.noChangesNeeded.has_value() && !outcome.manifest.has_value(),
+        "D3-2: a NoChangesNeeded outcome keeps its disposition");
+    require(outcome.repairAttempts == 2 && fixture.sessionFactory.createCalls == 3 && outcome.primaryRejectionCode == "planner.missing_submission" && outcome.lastRejectionCode == "manifest.invalid_write_path",
+        "D3-2: recovery and validation repair are the old two fresh sessions (no fourth is opened for the sake of a warning)");
+    require(outcome.diagnosticWarnings.size() == 3, "D3-2: one line per session");
+    if (outcome.diagnosticWarnings.size() == 3) {
+        for (std::size_t index = 0; index < 3; ++index)
+            require(outcome.diagnosticWarnings[index] == expectedPlannerLine(index + 1, kD32NearBytes, kD32Output, kD32Window), "D3-2: the line of the session N carries 'planner attempt N: '");
+    }
+    require(outcome.errorMessage.empty() && fixture.sessionFactory.log.sizeTakeCalls == 4, "D3-2: no error text, four real calls each consumed their fact");
+}
+
+void testD32TheWarningsSurviveEveryOtherOutcomePath()
+{
+    {   // cancelled: a NotSent StopRequested answer
+        Fixture fixture;
+        ProviderAgentTurnResponse stopped;
+        stopped.turnIndex = 0;
+        stopped.finishReason = ProviderAgentFinishReason::StopRequested;
+        stopped.dispatch = TurnDispatch::NotSent;
+        fixture.addSession({std::move(stopped)});
+        armSizes(fixture, {sizeFact(kD32ExceedsBytes)});
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output), {});
+        require(outcome.cancelled && !outcome.success && outcome.unrecordedUsageTurns == 0 && outcome.usage.inputTokens == 0, "D3-2: a NotSent cancellation keeps its accounting");
+        require(outcome.diagnosticWarnings.size() == 1 && outcome.diagnosticWarnings[0] == expectedPlannerLine(1, kD32ExceedsBytes, kD32Output, kD32Window), "D3-2: the cancelled outcome carries the line");
+    }
+    {   // the repair budget is exhausted: two malformed sessions, one line each
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, "not-json")});
+        armSizes(fixture, {sizeFact(kD32NearBytes)});
+        fixture.addSession({submitTurn(0, "still-not-json")});
+        armSizes(fixture, {sizeFact(kD32ExceedsBytes)});
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output), {});
+        require(!outcome.success && outcome.errorCode == "planner.repair_exhausted" && outcome.repairAttempts == 1 && outcome.errorMessage.find("Estimated request size") == std::string::npos,
+            "D3-2: the exhausted outcome is unchanged and its message has no warning");
+        require(outcome.diagnosticWarnings.size() == 2 && outcome.diagnosticWarnings[0] == expectedPlannerLine(1, kD32NearBytes, kD32Output, kD32Window)
+                    && outcome.diagnosticWarnings[1] == expectedPlannerLine(2, kD32ExceedsBytes, kD32Output, kD32Window),
+            "D3-2: both sessions are named in the exhausted outcome");
+    }
+    {   // VerificationActionRequired
+        Fixture fixture;
+        fixture.addSession({toolTurn(0, "action-required-1", kSubmitVerificationActionRequiredToolName, actionRequiredJson())});
+        armSizes(fixture, {sizeFact(kD32ExceedsBytes)});
+        auto plannerRequest = setupRequiredRequest();
+        plannerRequest.providerKind = "local";
+        plannerRequest.configuredContextWindowTokens = kD32Window;
+        plannerRequest.sessionRequest.maxOutputTokens = kD32Output;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        require(outcome.success && outcome.disposition == PlanningDisposition::VerificationActionRequired && outcome.verificationActionRequired.has_value() && !outcome.manifest.has_value(),
+            "D3-2: an ActionRequired outcome keeps its disposition");
+        require(outcome.diagnosticWarnings.size() == 1 && outcome.diagnosticWarnings[0] == expectedPlannerLine(1, kD32ExceedsBytes, kD32Output, kD32Window), "D3-2: the ActionRequired outcome carries the line");
+    }
+}
+
 int main()
 {
     try {
+    testB1KnownUsageOfARefusedPlannerTurnIsCountedOnceAndAudited();
+    testB1UnknownUsageIsAGapWithAndWithoutAGuard();
+    testB1AnUnknownSubmitFailureIsOneGapNotTwo();
+    testB1ARepairKeepsThePrimaryNumbersAndAddsItsOwn();
+    testB1AGuardRefusalOwnsNoSlotAndTakesNoFacts();
+    testB1APersistenceFailureOfTheSettlementReplacesTheSessionCode();
+    testD32PlannerReportsEachRealCallWithItsActualOutputCeiling();
+    testD32UnknownZeroWindowAndOtherKindsSayNothingButTheFactsAreConsumed();
+    testD32TheSizeFactIsReadBeforeTheFailedSettlementWhichStaysUnchanged();
+    testD32SeverityOnlyRisesInASessionAndEveryFreshSessionStartsOver();
+    testD32EveryFreshSessionOfTheIncidentChainHasItsOwnLine();
+    testD32TheWarningsSurviveEveryOtherOutcomePath();
     testValidPlanningUsesInspectOnlyToolsAndFreezesManifest();
     testPlannerPreservesCacheUsageAcrossAllTurns();
     testMalformedSubmissionGetsExactlyOneRepair();

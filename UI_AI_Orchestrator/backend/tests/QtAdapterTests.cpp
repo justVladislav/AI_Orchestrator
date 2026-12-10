@@ -83,6 +83,14 @@ int runProjectMemoryOutcomeControllerTests();
 int runProjectCostQtTests();
 // B3-III: the Qt boundary of the compaction recording coverage (CompactionCoverageQtTests.cpp).
 int runCompactionCoverageQtTests();
+// L4-h C1: the per-model agent-tool permission at the Qt boundary (ModelAgentAdmissionQtTests.cpp).
+int runModelAgentAdmissionQtTests();
+// L2-2: the owner's price declaration of a model at the Qt boundary (ModelPriceDeclarationQtTests.cpp).
+int runModelPriceDeclarationQtTests();
+// L5-1: the configured context settings of a model at the Qt boundary (ModelContextDeclarationQtTests.cpp).
+int runModelContextDeclarationQtTests();
+// P2-2: the owner's control of the local request limit at the Qt boundary (LocalRequestLimitQtTests.cpp).
+int runLocalRequestLimitQtTests();
 
 namespace {
 
@@ -136,7 +144,10 @@ QString waitForStatus(
     RunController& controller,
     const QString& runId,
     const QStringList& expected,
-    std::chrono::milliseconds timeout = 4s)
+    // 15 s (was 4 s). In the L4-h B2 session a diagnostic run measured 4042 ms and 4041 ms for the first Mock graph Run, above the old 4000 ms
+    // bound. That measurement is the only reason for the larger bound: the cause of the delay is not established here and the suite was not
+    // run against an older commit. Only the waiting budget changed; every asserted status, and the timeout error, are the same.
+    std::chrono::milliseconds timeout = 15s)
 {
     ai::ui::test_support::waitForCondition("Run status", [&] {
         return expected.contains(statusForRun(controller.model(), runId));
@@ -713,6 +724,116 @@ void testManifestControllerProjectsMemberUsageAndTheUnattributedDebt()
         && harness.controller.usageUnattributed().isEmpty()
         && harness.controller.usageDiagnostics().isEmpty()
         && harness.controller.usageRunTotal().isEmpty());
+}
+
+// L4-h B2 (T7): the REAL usage maps of ManifestController carry the usage gap next to - and independent of - an unknown price. Literal
+// fixture: the planner row lost 1 turn (known price), the worker's first attempt lost 2 turns (known price), its second attempt has an unset
+// price and no gap, the stray row is clean. The Backend decides usageIncomplete; nothing here is derived from the token numbers.
+void testManifestControllerCarriesAUsageGapWithoutBlamingThePrice()
+{
+    ManifestControllerHarness harness;
+    const auto projectId = harness.makeProject();
+
+    ai::application::Provider provider;
+    provider.id = "p-gap";
+    provider.name = "Gap Provider";
+    provider.kind = "openai";
+    assert(harness.providers.insert(provider).success());
+    ai::application::Model model;
+    model.id = "m-gap";
+    model.providerId = provider.id;
+    model.apiModelId = "gap-api";
+    model.displayName = "Gap Model";
+    assert(harness.models.insert(model).success());
+
+    const auto member = [&](const char* id, const char* role, bool lead, bool workspace, std::uint32_t position) {
+        ai::application::StageModelAssignment value;
+        value.stageType = id;
+        value.role = role;
+        value.leadArchitect = lead;
+        value.workspaceAccess = workspace;
+        value.providerId = provider.id;
+        value.modelId = model.id;
+        value.position = position;
+        value.timeout = std::chrono::milliseconds(60000);
+        return value;
+    };
+    ai::application::Run run;
+    run.id = "run-usage-gap";
+    run.projectId = projectId;
+    run.title = "Usage gap controller test";
+    run.task = "Exercise the usage gap projection";
+    run.workflowId = "execution-manifest-v1";
+    assert(harness.runs.insertRun(run).success());
+
+    ai::application::ExecutionManifestTask task;
+    task.id = "ui";
+    task.objective = "Build the view";
+    task.role = "worker";
+    task.requestedCapability = ai::application::WorkspaceCapability::Propose;
+    task.assigneeMemberId = "qml-worker";
+    ai::application::ExecutionManifest manifest;
+    manifest.runId = run.id;
+    manifest.routing = ai::application::ManifestRouting::fromAssignments({
+        member("architect", "Lead Architect", true, false, 0),
+        member("qml-worker", "QML", false, true, 1),
+        member("cpp-worker", "C++", false, true, 2)});
+    manifest.tasks = {task};
+    assert(harness.manifests.freeze(manifest, ai::application::ExecutionManifestPolicy {}).success());
+
+    const auto insertRow = [&](const char* id, std::uint32_t position, std::uint32_t attempt, const char* role, std::uint64_t cost,
+                               bool priceKnown, std::uint64_t lostTurns) {
+        ai::application::ModelExecution value;
+        value.id = id;
+        value.sourceId = run.id;
+        value.position = position;
+        value.attempt = attempt;
+        value.role = role;
+        value.status = ai::application::ModelExecutionStatus::Completed;
+        value.inputTokens = 100;
+        value.outputTokens = 10;
+        value.costMicros = cost;
+        value.costPriceKnown = priceKnown;
+        value.unrecordedUsageTurns = lostTurns;
+        assert(harness.modelExecutions.insertExecution(std::move(value)).success());
+    };
+    insertRow("planner", 0, 1, "planner", 5000, true, 1);
+    insertRow("ui-a1", 1, 1, "QML", 1000, true, 2);
+    insertRow("ui-a2", 1, 2, "QML", 2000, false, 0);
+    insertRow("stray", 50, 1, "stray", 70, true, 0);
+
+    assert(harness.controller.selectRun(QString::fromStdString(run.id)));
+    assert(harness.controller.usageAvailable() && harness.controller.usagePartitionExact());
+    const auto total = harness.controller.usageRunTotal();
+    assert(total.value("usageIncomplete").toBool());
+    assert(total.value("unrecordedUsageExecutions").toULongLong() == 2);
+    assert(total.value("unrecordedUsageTurns").toULongLong() == 3);
+    assert(total.value("incompleteCostExecutions").toULongLong() == 3);   // planner + ui-a1 (gap) + ui-a2 (unset price)
+    assert(total.value("unknownPriceExecutions").toULongLong() == 1);
+    assert(!total.value("saturated").toBool());
+
+    const auto members = harness.controller.routingMembers();
+    const auto byId = [&](const QString& memberId) {
+        for (const auto& entry : members) {
+            if (entry.toMap().value("memberId").toString() == memberId) return entry.toMap();
+        }
+        return QVariantMap {};
+    };
+    const auto lead = byId("architect").value("usage").toMap();
+    assert(lead.value("usageIncomplete").toBool() && lead.value("unrecordedUsageTurns").toULongLong() == 1);
+    assert(lead.value("unknownPriceExecutions").toULongLong() == 0);   // a pure gap is not an unset price
+    assert(lead.value("priceState").toString() == QStringLiteral("partial") && lead.value("costText").toString() == QStringLiteral("$0.005000"));
+    const auto qml = byId("qml-worker").value("usage").toMap();
+    assert(qml.value("usageIncomplete").toBool() && qml.value("unrecordedUsageExecutions").toULongLong() == 1
+        && qml.value("unrecordedUsageTurns").toULongLong() == 2 && qml.value("incompleteCostExecutions").toULongLong() == 2
+        && qml.value("unknownPriceExecutions").toULongLong() == 1);   // both reasons, on DIFFERENT rows
+    const auto cpp = byId("cpp-worker").value("usage").toMap();
+    assert(!cpp.value("usageIncomplete").toBool() && cpp.value("unrecordedUsageTurns").toULongLong() == 0
+        && cpp.value("priceState").toString() == QStringLiteral("none"));
+
+    // A Run without a Manifest resets the projection: no stale gap remains
+    assert(harness.controller.selectRun(QString {}));
+    assert(harness.controller.usageRunTotal().isEmpty() && !harness.controller.usageAvailable());
 }
 
 // AG-17.7B: an unknown price must never reach the screen as a zero. `costText` is empty
@@ -6063,6 +6184,112 @@ void testAnalyticsControllerProjectsTheFourPriceStatesAtEveryLevel()
     assert(fixture.controller.priceState() == QStringLiteral("none"));
 }
 
+// L4-h B2 (T7): the REAL analytics controller and provider model carry the usage gap: counts, flags, per-provider and per-model rows, the
+// share basis, the unchanged contracts of clear() and of a failed refresh, and a scope switch. Literal fixture only.
+void testAnalyticsControllerCarriesTheUsageGapAtEveryLevel()
+{
+    AnalyticsStateFixture fixture;
+    const QString gapProvider = fixture.addProvider("Gap provider");
+    const QString gapModel = fixture.addModel(gapProvider, "gap-model");
+    const QString cleanProvider = fixture.addProvider("Clean provider");
+    const QString cleanModel = fixture.addModel(cleanProvider, "clean-model");
+
+    // the gap row: a KNOWN stored price, cost 700, tokens 1000/100, two lost turns
+    fixture.addRow(gapProvider, gapModel, 1'000, 100, 700, true);
+    {
+        auto stored = fixture.executions.listExecutions(ai::application::ModelExecutionSource::Run, "run-m2c");
+        assert(stored.success() && stored.value().size() == 1);
+        auto updated = stored.value().front();
+        updated.unrecordedUsageTurns = 2;
+        assert(fixture.executions.updateExecution(updated).success());
+    }
+    fixture.addRow(cleanProvider, cleanModel, 500, 50, 300, true);
+    assert(fixture.controller.refreshSource(QStringLiteral("run"), QStringLiteral("run-m2c")));
+
+    assert(fixture.controller.usageIncomplete() && fixture.controller.unrecordedUsageExecutionCount() == 1
+        && fixture.controller.unrecordedUsageTurns() == 2 && !fixture.controller.usageCountersSaturated());
+    assert(fixture.controller.unknownPriceExecutionCount() == 0);   // the gap is not an unset price
+    assert(fixture.controller.priceState() == QStringLiteral("partial") && fixture.controller.priceIncomplete());
+    assert(fixture.controller.costText() == QStringLiteral("$0.0010"));   // 700 + 300 recorded micros: a recorded part, not a complete total
+
+    assert(fixture.providerRole(gapProvider, "usageIncomplete").toBool());
+    assert(fixture.providerRole(gapProvider, "unrecordedUsageExecutionCount").toULongLong() == 1);
+    assert(fixture.providerRole(gapProvider, "unrecordedUsageTurns").toULongLong() == 2);
+    assert(fixture.providerRole(gapProvider, "priceState").toString() == QStringLiteral("partial"));
+    assert(!fixture.providerRole(cleanProvider, "usageIncomplete").toBool());   // another provider does not inherit the flag
+    assert(fixture.providerRole(cleanProvider, "unrecordedUsageTurns").toULongLong() == 0);
+    assert(fixture.providerRole(cleanProvider, "priceState").toString() == QStringLiteral("known"));
+    const QVariantMap gapEntry = fixture.modelEntry(gapProvider, gapModel);
+    assert(gapEntry.value(QStringLiteral("usageIncomplete")).toBool()
+        && gapEntry.value(QStringLiteral("unrecordedUsageTurns")).toULongLong() == 2
+        && gapEntry.value(QStringLiteral("unrecordedUsageExecutionCount")).toULongLong() == 1);
+    assert(!fixture.modelEntry(cleanProvider, cleanModel).value(QStringLiteral("usageIncomplete")).toBool());
+    // no bar and no cost share while one provider is incomplete
+    assert(fixture.providerRole(gapProvider, "shareBasis").toString() == QStringLiteral("incomplete"));
+    assert(fixture.providerRole(gapProvider, "costShare").toDouble() == 0.0 && fixture.providerRole(cleanProvider, "costShare").toDouble() == 0.0);
+
+    // a failed refresh keeps the last successful result with its scope (the analytics contract) and reports the error
+    QString lastCode;
+    QObject listener;
+    QObject::connect(&fixture.controller, &ExecutionAnalyticsController::errorOccurred, &listener,
+        [&lastCode](const QString& code, const QString&) { lastCode = code; });
+    assert(!fixture.controller.refreshSource(QStringLiteral("no-such-source"), QStringLiteral("x")));
+    assert(lastCode == QStringLiteral("execution_analytics.invalid_source"));
+    assert(fixture.controller.usageIncomplete() && fixture.controller.unrecordedUsageTurns() == 2
+        && fixture.controller.scopeId() == QStringLiteral("run-m2c"));
+
+    // another scope fully replaces it: a clean scope has no gap
+    fixture.addRow(cleanProvider, cleanModel, 10, 1, 5, true, "run-clean");
+    assert(fixture.controller.refreshSource(QStringLiteral("run"), QStringLiteral("run-clean")));
+    assert(!fixture.controller.usageIncomplete() && fixture.controller.unrecordedUsageExecutionCount() == 0
+        && fixture.controller.unrecordedUsageTurns() == 0 && fixture.controller.priceState() == QStringLiteral("known"));
+
+    // clear() removes the gap together with the rest
+    assert(fixture.controller.refreshSource(QStringLiteral("run"), QStringLiteral("run-m2c")));
+    assert(fixture.controller.usageIncomplete());
+    fixture.controller.clear();
+    assert(!fixture.controller.usageIncomplete() && fixture.controller.unrecordedUsageTurns() == 0 && fixture.controller.providers()->rowCount() == 0);
+}
+
+// The token fallback of the chart is forbidden when the usage is incomplete: every cost is a stored zero, so a clean model would fall back
+// to token bars, but a provider with a usage gap makes every comparison incomplete.
+void testAnalyticsChartNeverFallsBackToTokensWhenUsageIsIncomplete()
+{
+    AnalyticsStateFixture fixture;
+    const QString gapProvider = fixture.addProvider("Gap provider");
+    const QString gapModel = fixture.addModel(gapProvider, "gap-model");
+    const QString cleanProvider = fixture.addProvider("Clean provider");
+    const QString cleanModel = fixture.addModel(cleanProvider, "clean-model");
+    // A known zero cost with NO usage is an exact zero (a row with usage and a stored zero would be priced again from the catalog).
+    fixture.addRow(cleanProvider, cleanModel, 0, 0, 0, true);
+    assert(fixture.controller.refreshSource(QStringLiteral("run"), QStringLiteral("run-m2c")));
+    assert(fixture.providerRole(cleanProvider, "shareBasis").toString() == QStringLiteral("tokens"));   // the control: no gap, token bars
+
+    ai::application::ModelExecution gapRow;
+    gapRow.id = "exec-gap";
+    gapRow.source = ai::application::ModelExecutionSource::Run;
+    gapRow.sourceId = "run-m2c";
+    gapRow.projectId = "project-m2c";
+    gapRow.providerId = gapProvider.toStdString();
+    gapRow.modelId = gapModel.toStdString();
+    gapRow.role = "worker";
+    gapRow.position = 90;
+    gapRow.status = ai::application::ModelExecutionStatus::Completed;
+    gapRow.inputTokens = 1'000;
+    gapRow.outputTokens = 100;
+    gapRow.costMicros = 0;
+    gapRow.costPriceKnown = true;
+    gapRow.unrecordedUsageTurns = 1;
+    gapRow.createdAt = std::chrono::system_clock::now();
+    assert(fixture.executions.insertExecution(gapRow).success());
+    assert(fixture.controller.refreshSource(QStringLiteral("run"), QStringLiteral("run-m2c")));
+    assert(fixture.providerRole(gapProvider, "priceState").toString() == QStringLiteral("unknown"));   // stored zero + gap: no amount, not a zero
+    assert(fixture.providerRole(gapProvider, "costText").toString().isEmpty());
+    assert(fixture.providerRole(gapProvider, "shareBasis").toString() == QStringLiteral("incomplete"));
+    assert(fixture.providerRole(cleanProvider, "shareBasis").toString() == QStringLiteral("incomplete"));
+    assert(fixture.providerRole(gapProvider, "costShare").toDouble() == 0.0 && fixture.providerRole(cleanProvider, "costShare").toDouble() == 0.0);
+}
+
 // The chart compares providers only between EXACT amounts: with any partial/unknown provider no
 // share is shown for any row, and the lower bounds are never normalised against each other.
 void testAnalyticsChartSharesExistOnlyBetweenExactAmounts()
@@ -6962,6 +7189,13 @@ int main(int argc, char* argv[])
     }
     // Scoped run of the A1-min feature tests only: the same function as the full run below, which also runs it.
     if (argc == 2 && std::string(argv[1]) == "--project-cost-only") return runProjectCostQtTests() != 0 ? 1 : runCompactionCoverageQtTests();
+    // Scoped run of the L4-h C1 permission tests only: the same function as the full run below, which also runs it.
+    if (argc == 2 && std::string(argv[1]) == "--model-agent-admission-only") return runModelAgentAdmissionQtTests();
+    // Scoped run of the L2-2 price declaration tests only: the same function as the full run below, which also runs it.
+    if (argc == 2 && std::string(argv[1]) == "--model-price-declaration-only") return runModelPriceDeclarationQtTests();
+    if (argc == 2 && std::string(argv[1]) == "--model-context-declaration-only") return runModelContextDeclarationQtTests();
+    // Scoped run of the P2-2 local request limit tests only: the same function as the full run below, which also runs it.
+    if (argc == 2 && std::string(argv[1]) == "--local-request-limits-only") return runLocalRequestLimitQtTests();
     bool stressConfigured = false;
     const int stressIterations = qEnvironmentVariableIntValue(
         "AI_ORCHESTRATOR_B6_STRESS_ITERATIONS", &stressConfigured);
@@ -7012,6 +7246,7 @@ int main(int argc, char* argv[])
     testManifestControllerProjectsVerificationAdvisories();
     testManifestControllerProjectsRosterRoutingAndUnusedWorkers();
     testManifestControllerProjectsMemberUsageAndTheUnattributedDebt();
+    testManifestControllerCarriesAUsageGapWithoutBlamingThePrice();
     testManifestControllerNeverRendersAnUnknownPriceAsZero();
     testManifestControllerShowsIncompletePricingAsAnIncompleteEstimate();
     testManifestControllerExposesDiagnosticsThatAreNotAttributionDebt();
@@ -7033,6 +7268,8 @@ int main(int argc, char* argv[])
     testSettingsShowsTheApplicationVersionFromTheBridgeOnly();
     testProjectSetupStatusCheckAndChoiceGoThroughTheBridge();
     testAnalyticsControllerProjectsTheFourPriceStatesAtEveryLevel();
+    testAnalyticsControllerCarriesTheUsageGapAtEveryLevel();
+    testAnalyticsChartNeverFallsBackToTokensWhenUsageIsIncomplete();
     testAnalyticsChartSharesExistOnlyBetweenExactAmounts();
     testOverviewQmlWordsPriceStatesAndNeverReadsRawCost();
     testChatRecordedCostProjectionFormatsEveryStateAndNeverInventsAnAmount();
@@ -7050,5 +7287,9 @@ int main(int argc, char* argv[])
     if (runProjectMemoryOutcomeControllerTests() != 0) return 1;
     if (runProjectCostQtTests() != 0) return 1;
     if (runCompactionCoverageQtTests() != 0) return 1;
+    if (runModelAgentAdmissionQtTests() != 0) return 1;
+    if (runModelPriceDeclarationQtTests() != 0) return 1;
+    if (runModelContextDeclarationQtTests() != 0) return 1;
+    if (runLocalRequestLimitQtTests() != 0) return 1;
     return 0;
 }

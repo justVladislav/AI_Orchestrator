@@ -15,10 +15,21 @@ Dialog {
     // is the provider's own apiModelId, a separate editable string).
     property string editingModelId: ""
 
+    // L4-h C1: the user's permission for agent tools on the SAVED model being edited. The page gives all three, live: the Backend's ready
+    // admission map of editingModelId (null while the model or the catalog read is missing), the model identifier as SAVED, and the immutable
+    // readiness of the runtime composition. The form stores no copy and runs no rule of its own.
+    property var admission: null
+    property string storedApiModelId: ""
+    property bool agentAdmissionAvailable: false
+    // The two intents; the page owns the one command. Neither is ever emitted by opening, prefilling, Save or Cancel.
+    signal agentAdmissionGrantRequested(string modelId)
+    signal agentAdmissionRevokeRequested(string modelId)
+
     signal modelAccepted(string providerId,
                          string modelId,
                          string name,
                          string contextLabel,
+                         string maxOutputTokens,
                          string inputPrice,
                          string outputPrice)
     signal modelEditAccepted(string modelId,
@@ -32,6 +43,8 @@ Dialog {
     anchors.centerIn: parent
     width: Math.min(parent ? parent.width - hostWindow.dp(32) : hostWindow.dp(500),
                     hostWindow.dp(500))
+    // Taller content scrolls inside the dialog (Save / Cancel are the footer and stay in view); a compact window never clips the dialog.
+    height: Math.min(implicitHeight, parent ? parent.height - hostWindow.dp(32) : implicitHeight)
     modal: true
     standardButtons: Dialog.NoButton
 
@@ -102,7 +115,23 @@ Dialog {
         }
     }
 
-    contentItem: ColumnLayout {
+    contentItem: Flickable {
+        id: scroller
+        objectName: "modelFormScroller"
+        clip: true
+        implicitHeight: formColumn.implicitHeight
+        contentWidth: width
+        contentHeight: formColumn.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+
+        ScrollBar.vertical: ScrollBar {
+            policy: scroller.contentHeight > scroller.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+        }
+
+    ColumnLayout {
+        id: formColumn
+        width: scroller.width
         spacing: dialog.hostWindow.dp(10)
 
         Text { text: qsTr("Model ID"); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); font.weight: Font.Medium }
@@ -114,7 +143,7 @@ Dialog {
             border.width: modelIdField.activeFocus ? 1 : 0
             border.color: dialog.colors.inputBorderFocused
             Text { anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); text: "model-id"; visible: modelIdField.text.length === 0 && !modelIdField.activeFocus; color: dialog.colors.textMuted; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: Text.AlignVCenter }
-            TextInput { id: modelIdField; anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); anchors.rightMargin: dialog.hostWindow.dp(11); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: TextInput.AlignVCenter; selectByMouse: true }
+            TextInput { id: modelIdField; objectName: "modelIdField"; anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); anchors.rightMargin: dialog.hostWindow.dp(11); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: TextInput.AlignVCenter; selectByMouse: true }
         }
 
         Text { text: qsTr("Display name"); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); font.weight: Font.Medium }
@@ -126,7 +155,7 @@ Dialog {
             border.width: nameField.activeFocus ? 1 : 0
             border.color: dialog.colors.inputBorderFocused
             Text { anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); text: qsTr("Model name"); visible: nameField.text.length === 0 && !nameField.activeFocus; color: dialog.colors.textMuted; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: Text.AlignVCenter }
-            TextInput { id: nameField; anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); anchors.rightMargin: dialog.hostWindow.dp(11); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: TextInput.AlignVCenter; selectByMouse: true }
+            TextInput { id: nameField; objectName: "modelNameField"; anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); anchors.rightMargin: dialog.hostWindow.dp(11); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: TextInput.AlignVCenter; selectByMouse: true }
         }
 
         RowLayout {
@@ -159,7 +188,7 @@ Dialog {
                     color: dialog.colors.inputBackground
                     border.width: maxOutputField.activeFocus ? 1 : 0
                     border.color: dialog.colors.inputBorderFocused
-                    TextInput { id: maxOutputField; anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); anchors.rightMargin: dialog.hostWindow.dp(11); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: TextInput.AlignVCenter; selectByMouse: true; validator: IntValidator { bottom: 1 } }
+                    TextInput { id: maxOutputField; objectName: "modelMaxOutputField"; anchors.fill: parent; anchors.leftMargin: dialog.hostWindow.dp(11); anchors.rightMargin: dialog.hostWindow.dp(11); color: dialog.colors.textPrimary; font.pixelSize: dialog.hostWindow.dp(11); verticalAlignment: TextInput.AlignVCenter; selectByMouse: true; validator: IntValidator { bottom: 1 } }
                 }
             }
 
@@ -216,13 +245,79 @@ Dialog {
             }
         }
 
-        RowLayout {
+        // L9-2: plain explanations of the two numbers above (always visible, not only a tooltip) and, in Add only, the next step to a permission.
+        // None of them changes a value, a validation or a permission.
+        Text {
+            objectName: "modelContextHelpText"
             Layout.fillWidth: true
-            Layout.topMargin: dialog.hostWindow.dp(4)
+            text: qsTr("This is the configured context size, not a measured server setting. For a local server, check its configured context separately.")
+            textFormat: Text.PlainText
+            color: dialog.colors.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: dialog.hostWindow.dp(10)
+        }
+        Text {
+            objectName: "modelMaxOutputHelpText"
+            Layout.fillWidth: true
+            text: qsTr("This is the configured reply budget. Run roles and limits may change the requested budget. If the limit is reached, the reply can stop early.")
+            textFormat: Text.PlainText
+            color: dialog.colors.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: dialog.hostWindow.dp(10)
+        }
+        Text {
+            objectName: "modelAddAdmissionNextStep"
+            Layout.fillWidth: true
+            visible: !dialog.editMode
+            text: qsTr("After saving, open Edit model and allow agent tools before using this model in a Run.")
+            textFormat: Text.PlainText
+            color: dialog.colors.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: dialog.hostWindow.dp(10)
+        }
+
+        Text {
+            visible: dialog.editMode
+            text: qsTr("Agent tools")
+            color: dialog.colors.textPrimary
+            font.pixelSize: dialog.hostWindow.dp(11)
+            font.weight: Font.Medium
+        }
+        // Only an EXISTING model has a permission: a new model starts without one, and it is allowed after it is saved and reopened.
+        ModelAgentAdmissionPanel {
+            id: admissionPanel
+            objectName: "modelFormAdmissionPanel"
+            visible: dialog.editMode
+            Layout.fillWidth: true
+            hostWindow: dialog.hostWindow
+            colors: dialog.colors
+            admission: dialog.admission
+            runtimeAvailable: dialog.agentAdmissionAvailable
+            apiModelIdEdited: dialog.editMode && modelIdField.text !== dialog.storedApiModelId
+            onGrantRequested: dialog.agentAdmissionGrantRequested(dialog.editingModelId)
+            onRevokeRequested: dialog.agentAdmissionRevokeRequested(dialog.editingModelId)
+        }
+    }
+    }
+
+    // The buttons are the footer, so a taller form scrolls above them and they always stay reachable.
+    footer: Item {
+        implicitHeight: buttonRow.implicitHeight + dialog.hostWindow.dp(20)
+
+        RowLayout {
+            id: buttonRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: dialog.hostWindow.dp(18)
+            anchors.rightMargin: dialog.hostWindow.dp(18)
+            anchors.topMargin: dialog.hostWindow.dp(4)
+            spacing: dialog.hostWindow.dp(8)
 
             Item { Layout.fillWidth: true }
 
             ProviderActionButton {
+                objectName: "modelCancelButton"
                 text: qsTr("Cancel")
                 hostWindow: dialog.hostWindow
                 colors: dialog.colors
@@ -230,6 +325,7 @@ Dialog {
             }
 
             ProviderActionButton {
+                objectName: "modelSaveButton"
                 text: dialog.editMode ? qsTr("Save changes") : qsTr("Add model")
                 primary: true
                 enabled: modelIdField.text.trim().length > 0
@@ -250,6 +346,7 @@ Dialog {
                                              modelIdField.text.trim(),
                                              nameField.text.trim(),
                                              contextField.text.trim(),
+                                             maxOutputField.text.trim(),
                                              inputPriceField.text.trim(),
                                              outputPriceField.text.trim())
                     }

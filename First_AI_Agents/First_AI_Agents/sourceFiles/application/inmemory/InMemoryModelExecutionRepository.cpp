@@ -3,6 +3,8 @@
 #include "ai/application/budget/CacheDurationAccounting.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace ai::application {
@@ -24,6 +26,11 @@ common::Result<void> validateCacheUsage(const ModelExecution& value)
         return common::Result<void>::failure(executionError(
             "model_execution.invalid_cache_usage",
             "Cache-creation and cache-read tokens must fit within input tokens"));
+    }
+    // L4-h B1: the same durable range as the SQLite column; refused, never narrowed (the in-memory store is the contract double).
+    if (value.unrecordedUsageTurns > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return common::Result<void>::failure(executionError(
+            "persistence.value_out_of_range", "Unsigned value exceeds SQLite INTEGER range"));
     }
     return common::Result<void>::ok();
 }

@@ -24,6 +24,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -277,6 +278,183 @@ void testASuccessfulRefreshReplacesEverythingAndKeepsTheSourcesApart()
     require(rig.fixture.compactions.writes == 0 && rig.fixture.ledger.writes == 0, "a refresh never writes");
 }
 
+// L4-h B2 (T7): a usage gap of the ledger travels through the real controller, the projection map and the provider model; it is separate
+// from the price-only count, it never hides behind a known compaction sum, it blocks cost shares AND the token fallback, and it is cleared
+// with everything else (failed read, scope change, clear). Literal fixture only.
+void testALedgerUsageGapIsCarriedByTheControllerTheProjectionAndTheModel()
+{
+    Rig rig;
+    auto gapped = ledgerRow("e1", "p", "prov", "m", 10, 10, 200, true, 1);
+    gapped.unrecordedUsageTurns = 2;
+    require(rig.fixture.ledger.insertExecution(gapped).success(), "seed the gapped ledger row");
+    rig.fixture.compactions.records = {compactionRecord("c1", "p", "prov", "m", true, 300, 5, 5, S::Completed, 2),
+        compactionRecord("o1", "other", "prov", "m", true, 9999, 1, 1, S::Completed, 4)};
+    int summaryChanges = 0;
+    QObject::connect(&rig.controller, &ProjectCostController::summaryChanged, &rig.listener, [&] { ++summaryChanges; });
+
+    require(rig.controller.refreshProject(QStringLiteral("p")), "the refresh succeeds");
+    require(rig.controller.usageIncomplete() && rig.controller.unrecordedUsageExecutionCount() == 1 && rig.controller.unrecordedUsageTurns() == 2,
+        "the controller reports the gap: 1 row, 2 turns");
+    require(rig.controller.incompletePriceCount() == 0 && rig.controller.incompleteCostCount() == 1,
+        "the price-only count stays 0 while the combined incompleteness is 1");
+    require(rig.controller.priceState() == "partial" && rig.controller.priceIncomplete() && rig.controller.costText() == q("$0.0005"),
+        "a known compaction sum does not hide the gap: partial, with the recorded part $0.0002 + $0.0003");
+    require(summaryChanges >= 1, "summaryChanged was emitted for the gap");
+
+    const auto role = [&](const char* name) { return rig.controller.providers()->data(rig.controller.providers()->index(0, 0), rig.controller.providers()->roleNames().key(name)); };
+    require(role("usageIncomplete").toBool() && role("unrecordedUsageExecutionCount").toULongLong() == 1 && role("unrecordedUsageTurns").toULongLong() == 2
+            && role("incompleteCostCount").toULongLong() == 1 && role("incompletePriceCount").toULongLong() == 0,
+        "the provider row carries the gap and keeps the price-only count apart");
+    const QVariantList models = role("models").toList();
+    require(models.size() == 1 && models[0].toMap().value("usageIncomplete").toBool() && models[0].toMap().value("unrecordedUsageTurns").toULongLong() == 2
+            && models[0].toMap().value("incompleteCostCount").toULongLong() == 1 && models[0].toMap().value("incompletePriceCount").toULongLong() == 0,
+        "the model entry carries the gap, the combined count and the separate price count");
+    require(rig.controller.shareBasis() == "incomplete" && role("costShare").toDouble() == 0.0, "no bar while the usage is incomplete");
+
+    // the projection map of the same aggregate says the same (this is what every model row is made of)
+    // The Result owns the aggregate: it is kept in a named local for as long as anything reads into it (never a reference into a temporary).
+    const auto composed = rig.fixture.service.projectCost("p");
+    require(composed.success(), "the project cost of the same scope can be composed again");
+    const auto map = ai::ui::project_cost::aggregateMap(composed.value().totals);
+    require(map.value("usageIncomplete").toBool() && map.value("unrecordedUsageExecutionCount").toULongLong() == 1
+            && map.value("unrecordedUsageTurns").toULongLong() == 2 && map.value("incompleteCostCount").toULongLong() == 1,
+        "aggregateMap carries the new keys");
+
+    // a clean control has none of it
+    Rig clean;
+    require(clean.fixture.ledger.insertExecution(ledgerRow("e1", "p", "prov", "m", 10, 10, 200, true, 1)).success(), "seed the clean row");
+    require(clean.controller.refreshProject(QStringLiteral("p")) && !clean.controller.usageIncomplete() && clean.controller.unrecordedUsageTurns() == 0
+            && clean.controller.incompleteCostCount() == 0 && clean.controller.priceState() == "known",
+        "without a gap nothing new appears");
+
+    // a failed read clears the gap together with the previous result (the project-cost contract)
+    rig.fixture.compactions.listFailure = scripted("test.compaction_down");
+    require(!rig.controller.refreshProject(QStringLiteral("p")), "the read fails");
+    require(!rig.controller.usageIncomplete() && rig.controller.unrecordedUsageTurns() == 0 && rig.controller.unrecordedUsageExecutionCount() == 0
+            && rig.controller.incompleteCostCount() == 0 && rig.controller.priceState() == "none" && rig.controller.providers()->rowCount() == 0,
+        "after a failure there is no old gap, and no 'no gap' claim either: the state is unavailable");
+    require(rig.controller.loadState() == "unavailable", "the load state says the read failed");
+    rig.fixture.compactions.listFailure.reset();
+
+    // recovery brings it back; another scope replaces it; clear() removes it
+    require(rig.controller.refreshProject(QStringLiteral("p")) && rig.controller.usageIncomplete(), "recovery: the gap is back");
+    require(rig.controller.refreshProject(QStringLiteral("other")) && !rig.controller.usageIncomplete() && rig.controller.unrecordedUsageTurns() == 0
+            && rig.controller.scopeId() == "other", "another scope replaces the result completely: no gap");
+    require(rig.controller.refreshProject(QStringLiteral("p")) && rig.controller.usageIncomplete(), "back to the gapped scope");
+    rig.controller.clear();
+    require(!rig.controller.usageIncomplete() && rig.controller.unrecordedUsageTurns() == 0 && rig.controller.incompleteCostCount() == 0,
+        "clear() removes the gap with the rest");
+}
+
+// L4-h B2 follow-up R1: a ledger counter that really saturates is carried as an explicit flag through the real controller, the provider role and
+// the model map. The saturation is produced by three stored rows (lost turns INT64_MAX, INT64_MAX, 2: each storable, the uint64 sum is not), not
+// written by hand; landing exactly on UINT64_MAX is a control that must NOT raise it. Everything is cleared with the rest of the state.
+void testASaturatedUsageCounterIsCarriedAsAFlagByTheControllerTheRoleAndTheModelMap()
+{
+    constexpr std::uint64_t kStorable = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    constexpr std::uint64_t kCeiling = std::numeric_limits<std::uint64_t>::max();
+    struct Seed { const char* id; std::uint64_t turns; int seconds; };
+    const auto seed = [](Rig& rig, const std::vector<Seed>& rows) {
+        for (const auto& row : rows) {
+            auto stored = ledgerRow(row.id, "p", "prov", "m", 10, 10, 200, true, row.seconds);
+            stored.unrecordedUsageTurns = row.turns;
+            require(rig.fixture.ledger.insertExecution(stored).success(), "seed a ledger row with a lost-turn count");
+        }
+    };
+    const auto role = [](Rig& rig, const char* name) {
+        return rig.controller.providers()->data(rig.controller.providers()->index(0, 0), rig.controller.providers()->roleNames().key(name));
+    };
+
+    // the control: INT64_MAX + INT64_MAX + 1 is exactly UINT64_MAX - the counter is at its ceiling but has not overflowed
+    Rig exact;
+    seed(exact, {{"e1", kStorable, 1}, {"e2", kStorable, 2}, {"e3", 1, 3}});
+    require(exact.controller.refreshProject(QStringLiteral("p")), "the exact-ceiling refresh succeeds");
+    require(exact.controller.unrecordedUsageTurns() == kCeiling && !exact.controller.usageCountersSaturated() && exact.controller.usageIncomplete(),
+        "landing exactly on the ceiling is no overflow (a real gap, no saturation flag)");
+    require(!role(exact, "usageCountersSaturated").toBool(), "the provider role agrees on the exact landing");
+
+    // one more lost turn does overflow: the sum stays at the ceiling and the flag says so
+    Rig rig;
+    seed(rig, {{"e1", kStorable, 1}, {"e2", kStorable, 2}, {"e3", 2, 3}});
+    int summaryChanges = 0;
+    QObject::connect(&rig.controller, &ProjectCostController::summaryChanged, &rig.listener, [&] { ++summaryChanges; });
+    require(rig.controller.refreshProject(QStringLiteral("p")), "the saturating refresh succeeds");
+    require(rig.controller.unrecordedUsageTurns() == kCeiling && rig.controller.unrecordedUsageExecutionCount() == 3,
+        "the gap counters stay at the ceiling and count the three rows");
+    require(rig.controller.usageCountersSaturated() && rig.controller.usageIncomplete() && summaryChanges >= 1,
+        "the controller exposes the saturation as its own flag next to the real gap, and summaryChanged fired");
+    require(rig.controller.priceState() != "known", "a saturated total is never a known one");
+    require(role(rig, "usageCountersSaturated").toBool() && role(rig, "usageIncomplete").toBool() && role(rig, "unrecordedUsageTurns").toULongLong() == kCeiling,
+        "the provider role carries the flag");
+    const QVariantList models = role(rig, "models").toList();
+    require(models.size() == 1 && models[0].toMap().value("usageCountersSaturated").toBool(), "the model map carries the flag");
+    const auto composed = rig.fixture.service.projectCost("p");
+    require(composed.success(), "the same scope can be composed again");
+    require(ai::ui::project_cost::aggregateMap(composed.value().totals).value("usageCountersSaturated").toBool(), "aggregateMap carries the flag");
+
+    // a clean scope never has it
+    Rig clean;
+    require(clean.fixture.ledger.insertExecution(ledgerRow("e1", "p", "prov", "m", 10, 10, 200, true, 1)).success(), "seed the clean row");
+    require(clean.controller.refreshProject(QStringLiteral("p")) && !clean.controller.usageCountersSaturated()
+            && !role(clean, "usageCountersSaturated").toBool(),
+        "without saturation the flag is false");
+
+    // a failed read clears it with the previous result (no old flag, no "not saturated" claim either), recovery restores it, another scope
+    // replaces it, clear() removes it
+    rig.fixture.compactions.listFailure = scripted("test.compaction_down");
+    require(!rig.controller.refreshProject(QStringLiteral("p")) && !rig.controller.usageCountersSaturated() && rig.controller.providers()->rowCount() == 0
+            && rig.controller.loadState() == "unavailable",
+        "a failed read leaves no flag and no rows");
+    rig.fixture.compactions.listFailure.reset();
+    require(rig.controller.refreshProject(QStringLiteral("p")) && rig.controller.usageCountersSaturated(), "recovery brings the flag back");
+    require(rig.controller.refreshProject(QStringLiteral("other")) && !rig.controller.usageCountersSaturated() && rig.controller.scopeId() == "other",
+        "another scope replaces the result completely");
+    require(rig.controller.refreshProject(QStringLiteral("p")) && rig.controller.usageCountersSaturated(), "back to the saturated scope");
+    rig.controller.clear();
+    require(!rig.controller.usageCountersSaturated(), "clear() removes the flag with the rest");
+}
+
+// A provider with a usage gap makes the whole chart incomplete, whatever the other providers look like, and the token fallback is never
+// used while the usage is incomplete.
+void testAUsageGapBlocksTheCostSharesAndTheTokenFallback()
+{
+    Rig rig;
+    require(rig.fixture.catalog.insert(catalogModel("m2", "prov2", "Model 2")).success(), "seed a second model");
+    // an exact zero (no usage, a known price): without a gap the chart falls back to tokens. A stored zero WITH usage would be priced
+    // again from the catalog, so it is not used as the control.
+    require(rig.fixture.ledger.insertExecution(ledgerRow("e1", "p", "prov2", "m2", 0, 0, 0, true, 1)).success(), "seed the clean provider");
+    require(rig.controller.refreshProject(QStringLiteral("p")), "refresh");
+    require(rig.controller.shareBasis() == "tokens", "the control: without a gap the share basis is tokens");
+
+    auto gapped = ledgerRow("e2", "p", "prov", "m", 1'000, 100, 0, true, 2);
+    gapped.unrecordedUsageTurns = 1;
+    require(rig.fixture.ledger.insertExecution(gapped).success(), "seed the gapped provider");
+    require(rig.controller.refreshProject(QStringLiteral("p")), "refresh again");
+    require(rig.controller.shareBasis() == "incomplete", "a gapped provider makes the basis incomplete, never tokens");
+    for (int row = 0; row < rig.controller.providers()->rowCount(); ++row) {
+        require(rig.controller.providers()->data(rig.controller.providers()->index(row, 0), rig.controller.providers()->roleNames().key("costShare")).toDouble() == 0.0,
+            "no share for any row");
+    }
+    // a stored zero with a gap is an unknown amount, not a zero
+    require(rig.controller.priceState() == "partial" && rig.controller.usageIncomplete(), "the total is partial: one clean row, one gapped row");
+
+    // the pure shares function agrees (the same decision, no Qt model involved)
+    app::ProviderProjectCost clean;
+    clean.providerId = "a";
+    clean.totals.ledger.executionCount = 1;
+    clean.totals.ledger.inputTokens = 5;
+    app::ProviderProjectCost gappedProvider;
+    gappedProvider.providerId = "b";
+    gappedProvider.totals.ledger.executionCount = 1;
+    gappedProvider.totals.ledger.inputTokens = 5;
+    gappedProvider.totals.ledger.unrecordedUsageExecutionCount = 1;
+    gappedProvider.totals.ledger.unrecordedUsageTurns = 1;
+    gappedProvider.totals.ledger.incompleteCostExecutionCount = 1;
+    require(computeProjectCostShares({clean}).basis == "tokens", "a clean list falls back to tokens");
+    const auto shares = computeProjectCostShares({clean, gappedProvider});
+    require(shares.basis == "incomplete" && shares.shares[0] == 0.0 && shares.shares[1] == 0.0, "any gapped provider: incomplete, no shares");
+}
+
 void testAFailureReplacesTheStateBeforeEitherObserverAndEmitsTheErrorExactlyOnce()
 {
     Rig rig;
@@ -449,6 +627,11 @@ int runProjectCostQtTests()
         {"testTheNewSharesEqualTheOlderModelOnLedgerOnlyRows", testTheNewSharesEqualTheOlderModelOnLedgerOnlyRows},
         {"testTheProviderModelKeepsTheTwoSourcesApartAndFallsBackToIds", testTheProviderModelKeepsTheTwoSourcesApartAndFallsBackToIds},
         {"testASuccessfulRefreshReplacesEverythingAndKeepsTheSourcesApart", testASuccessfulRefreshReplacesEverythingAndKeepsTheSourcesApart},
+        {"testALedgerUsageGapIsCarriedByTheControllerTheProjectionAndTheModel",
+            testALedgerUsageGapIsCarriedByTheControllerTheProjectionAndTheModel},
+        {"testAUsageGapBlocksTheCostSharesAndTheTokenFallback", testAUsageGapBlocksTheCostSharesAndTheTokenFallback},
+        {"testASaturatedUsageCounterIsCarriedAsAFlagByTheControllerTheRoleAndTheModelMap",
+            testASaturatedUsageCounterIsCarriedAsAFlagByTheControllerTheRoleAndTheModelMap},
         {"testAFailureReplacesTheStateBeforeEitherObserverAndEmitsTheErrorExactlyOnce",
             testAFailureReplacesTheStateBeforeEitherObserverAndEmitsTheErrorExactlyOnce},
         {"testEachSourceFailureIsUnavailableWithItsOwnErrorAndNeverALedgerOnlyTotal",

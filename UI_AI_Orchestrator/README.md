@@ -5,7 +5,13 @@ Qt 6 Quick/QML desktop composition for the sibling AI Orchestrator Backend.
 QML communicates through `BackendBridge` controllers/models. Persistence,
 provider calls, workspace access, and orchestration rules stay outside QML.
 
-## Cost and recovery views in 1.0.2
+## Local-provider setup in 1.1.0
+
+Providers and models presents same-computer server addresses, connection/model-list reports, configured Context/Max output, pricing, request limits and per-model admission. Add model preserves its entered Max output; unknown prices show **Price not set**. Admission is configured after saving through Edit model and applies to agent tools, not ordinary Chat. The Backend remains responsible for route policy, argument validation and persistence; QML does not certify server capabilities.
+
+See the [1.1.0 guide](../docs/releases/1.1.0.md) for setup, schema 79, the limited local-model acceptance and the checks still needed before release.
+
+## Cost and recovery views introduced in 1.0.2
 
 Overview uses `ProjectCostController` for the recorded-token metric, monetary
 composition, provider rows, and separate compaction coverage. A failed monetary

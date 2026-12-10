@@ -163,6 +163,17 @@ struct Rig {
     {
         check(fixture.ledger.insertExecution(ledgerRow(id, "p", "prov", "m", 10, 10, cost, priceKnown, seconds)).success(), "seed the ledger");
     }
+    // L4-h B2: rewrite one stored ledger row (its stored price pair and its stored lost-turn count) through the repository's own update.
+    void setLedger(const char* id, std::uint64_t cost, bool priceKnown, std::uint64_t lostTurns)
+    {
+        const auto found = fixture.ledger.findExecution(id);
+        check(found.success() && found.value().has_value(), "the ledger row exists");
+        auto stored = *found.value();
+        stored.costMicros = cost;
+        stored.costPriceKnown = priceKnown;
+        stored.unrecordedUsageTurns = lostTurns;
+        check(fixture.ledger.updateExecution(stored).success(), "the ledger row is updated");
+    }
     void compaction(const char* id, std::optional<bool> known, std::uint64_t cost, std::uint64_t in, std::uint64_t out, S status,
         int seconds = 1)
     {
@@ -177,7 +188,7 @@ struct Rig {
 
 const char* const kCardTexts[] = {"projectCostTitle", "projectCostValue", "projectCostStatus", "projectCostBreakdown",
     "projectCostNoPriceRecords", "projectCostErrorCode", "projectCostCoverage", "projectCostDetailsToggle",
-    "projectCostDetailsCoverage", "projectCostDetailsPricing"};
+    "projectCostDetailsCoverage", "projectCostDetailsPricing", "projectCostUsageIncomplete", "projectCostUsageIncompleteDetail"};
 
 // Every VISIBLE text of the card: whole (not cut), inside the card, and clear of every other visible text.
 void checkCardGeometry(QObject* card, const char* what)
@@ -338,6 +349,78 @@ void scenarios(QObject* root, QQuickWindow& window, Rig& rig)
     }
     rig.fixture.compactions.listFailure.reset();
     set("cardWidth", 420.0);
+
+    // ---- L4-h B2 (T8): a usage gap is its own visible fact, apart from an unset price ----
+    const QString kUsageTitle = QStringLiteral("Token usage incomplete");
+    const QString kUsageDetail = QStringLiteral("Some provider turns have no recorded usage. Token and cost totals are incomplete.");
+    rig.fixture.compactions.records.clear();
+    rig.compaction("g-c1", true, 300, 5, 5, S::Completed);
+    // known compaction ($0.0003) + the ledger row e1 ($0.0002, known price) - without a gap this is a plain known sum
+    rig.setLedger("e1", 200, true, 0);
+    rig.refresh();
+    check(textNamed(card, "projectCostValue") == money("$0.0005") && !visibleNamed(card, "projectCostUsageIncomplete")
+            && !visibleNamed(card, "projectCostUsageIncompleteDetail"),
+        "the control: without a gap the card shows the known sum and no usage warning");
+
+    // gap only (the price is KNOWN): the usage warning appears, and the price warning does not
+    rig.setLedger("e1", 200, true, 2);
+    rig.refresh();
+    check(textNamed(card, "projectCostValue") == QStringLiteral("Incomplete estimate: $0.0005; total unknown"),
+        "gap only: the recorded part is shown as an incomplete estimate, never as the exact $0.0005");
+    check(visibleNamed(card, "projectCostUsageIncomplete") && textNamed(card, "projectCostUsageIncomplete") == kUsageTitle
+            && visibleNamed(card, "projectCostUsageIncompleteDetail") && textNamed(card, "projectCostUsageIncompleteDetail") == kUsageDetail,
+        "gap only: 'Token usage incomplete' and its explanation are visible, word for word");
+    check(!visibleNamed(card, "projectCostStatus"), "gap only: no price line - an unset price is not the reason");
+    for (const char* name : kCardTexts) {
+        QObject* found = visualChildNamed(card, QString::fromLatin1(name));
+        if (found == nullptr || !flagOf(found, "visible")) continue;
+        check(!found->property("text").toString().contains(QStringLiteral("incomplete price")) && !found->property("text").toString().contains(QStringLiteral("unknown price")),
+            "gap only: no visible text blames a price");
+    }
+    checkCardGeometry(card, "gap-only card");
+    saveShot(root, QStringLiteral("b2-cost-card-usage-gap"));
+
+    // price only (no gap): the old price warning, no usage warning
+    rig.setLedger("e1", 0, false, 0);
+    rig.refresh();
+    check(textNamed(card, "projectCostStatus") == QStringLiteral("1 of 2 pricing entries have an incomplete price")
+            && !visibleNamed(card, "projectCostUsageIncomplete") && !visibleNamed(card, "projectCostUsageIncompleteDetail"),
+        "price only: the price warning stays and no usage warning appears");
+
+    // both reasons: both are visible
+    rig.setLedger("e1", 0, false, 1);
+    rig.refresh();
+    check(textNamed(card, "projectCostStatus") == QStringLiteral("1 of 2 pricing entries have an incomplete price")
+            && visibleNamed(card, "projectCostUsageIncomplete") && textNamed(card, "projectCostUsageIncomplete") == kUsageTitle,
+        "both reasons: the price line and the usage warning are both shown");
+    checkCardGeometry(card, "both-reasons card");
+
+    // every row incomplete with a stored zero: unknown, no exact $0, and still the usage warning (the price is known, the amount is not)
+    rig.fixture.compactions.records.clear();
+    rig.setLedger("e1", 0, true, 1);
+    rig.refresh();
+    check(textNamed(card, "projectCostValue") == QStringLiteral("Cost unknown") && !textNamed(card, "projectCostValue").contains(QStringLiteral("$")),
+        "gap with a stored zero: 'Cost unknown', never a known $0");
+    check(!visibleNamed(card, "projectCostStatus") && visibleNamed(card, "projectCostUsageIncomplete"),
+        "gap with a stored zero: no false price sentence, the usage warning is visible");
+    checkCardGeometry(card, "unknown-with-gap card");
+
+    // a failed read after a gap: nothing stays (the project-cost contract), then recovery brings it back
+    rig.fixture.compactions.listFailure = scripted("test.compaction_down");
+    rig.refresh();
+    check(textNamed(card, "projectCostValue") == QStringLiteral("Unavailable") && !visibleNamed(card, "projectCostUsageIncomplete")
+            && !visibleNamed(card, "projectCostUsageIncompleteDetail"),
+        "an unreadable estimate shows no usage warning (and does not claim there is no gap)");
+    rig.fixture.compactions.listFailure.reset();
+    rig.refresh();
+    check(visibleNamed(card, "projectCostUsageIncomplete"), "recovery: the usage warning is back");
+
+    // clear: idle, no warning
+    check(QMetaObject::invokeMethod(&rig.controller, "clear"), "the controller is cleared");
+    settle();
+    check(!visibleNamed(card, "projectCostUsageIncomplete") && textNamed(card, "projectCostStatus") == QStringLiteral("No project selected"),
+        "an idle card has no usage warning");
+    rig.refresh();
 }
 
 QVariantList chartRows(bool withCompactions, const char* basis)
@@ -394,6 +477,99 @@ void chartScenarios(QObject* root)
             "the row elements do not overlap");
     }
     saveShot(root, QStringLiteral("a1min-cost-chart-unavailable-shares"));
+
+    // ---- L4-h B2 (T8): a provider with a usage gap is marked on its row; a clean one is word for word unchanged ----
+    set("sharesNote", QString());
+    QVariantList gapped = chartRows(false, "incomplete");
+    QVariantMap gappedRow = gapped.constFirst().toMap();
+    gappedRow.insert(QStringLiteral("usageIncomplete"), true);
+    gappedRow.insert(QStringLiteral("priceIncomplete"), true);
+    gappedRow.insert(QStringLiteral("costLabel"), QStringLiteral("Incomplete estimate: $0.2507; total unknown"));
+    set("providers", QVariantList {gappedRow});
+    check(visibleNamed(chart, "providerUsageIncompleteLabel")
+            && textNamed(chart, "providerUsageIncompleteLabel").startsWith(QStringLiteral("Token usage incomplete"))
+            && textNamed(chart, "providerUsageIncompleteLabel").contains(QStringLiteral("Some provider turns have no recorded usage. Token and cost totals are incomplete.")),
+        "the gapped provider row says the usage is incomplete");
+    check(textNamed(chart, "providerTokensLabel") == QStringLiteral("4.2M tokens recorded"), "its tokens are marked as recorded");
+    checkTextFits(visualChildNamed(chart, QStringLiteral("providerUsageIncompleteLabel")), "usage note");
+    for (const double width : {620.0, 420.0, 300.0}) {
+        set("cardWidth", width);
+        const QRectF chartRect = sceneRectOf(chart);
+        QObject* note = visualChildNamed(chart, QStringLiteral("providerUsageIncompleteLabel"));
+        QObject* tokens = visualChildNamed(chart, QStringLiteral("providerTokensLabel"));
+        QObject* incomplete = visualChildNamed(chart, QStringLiteral("providerIncompleteCostLabel"));
+        check(note && tokens && incomplete, "the gapped row elements exist");
+        for (QObject* part : {note, tokens, incomplete}) {
+            checkTextFits(part, "gapped chart element");
+            check(inside(part, chartRect), "gapped chart element inside the panel");
+        }
+        check(!overlaps(note, tokens) && !overlaps(note, incomplete), "the usage note does not overlap its neighbours");
+    }
+    set("cardWidth", 420.0);
+    saveShot(root, QStringLiteral("b2-cost-chart-usage-gap"));
+    // the control: the same row without the flag is the old row, word for word
+    set("providers", chartRows(false, "cost"));
+    check(!visibleNamed(chart, "providerUsageIncompleteLabel") && textNamed(chart, "providerTokensLabel") == QStringLiteral("4.2M tokens"),
+        "a clean provider row is unchanged: no usage note, plain tokens");
+}
+
+void collectItemsNamed(QObject* root, const QString& name, QList<QObject*>& out)
+{
+    auto* item = qobject_cast<QQuickItem*>(root);
+    if (item == nullptr) return;
+    if (item->objectName() == name) out.append(item);
+    for (QQuickItem* child : item->childItems()) collectItemsNamed(child, name, out);
+}
+
+// L4-h B2 (T8): the REAL provider details popup. Every model row with a gap is marked after the popup opens; a clean one is not.
+void popupScenarios(QObject* root, QQuickWindow& window)
+{
+    static_cast<void>(window);
+    QObject* popup = root->findChild<QObject*>(QStringLiteral("popup"));
+    check(popup != nullptr, "the details popup exists");
+    const auto modelRow = [](const char* name, bool usageIncomplete, bool priceIncomplete) {
+        QVariantMap row {{"name", QString::fromLatin1(name)}, {"executionCount", 1}, {"compactionCount", 0}, {"inputLabel", QStringLiteral("10")},
+            {"outputLabel", QStringLiteral("5")}, {"averageLatencyMs", 100}, {"priceIncomplete", priceIncomplete},
+            {"costLabel", priceIncomplete ? QStringLiteral("Incomplete estimate: $0.0005; total unknown") : QStringLiteral("$0.0005")}};
+        if (usageIncomplete) row.insert(QStringLiteral("usageIncomplete"), true);
+        return row;
+    };
+    check(root->setProperty("popupData", QVariantMap {{"name", QStringLiteral("Provider A")},
+              {"models", QVariantList {modelRow("gap-model", true, true), modelRow("clean-model", false, false)}}}),
+        "the popup data is set");
+    check(QMetaObject::invokeMethod(popup, "open"), "the popup opens");
+    settle(60);
+    auto* content = qobject_cast<QQuickItem*>(popup->property("contentItem").value<QObject*>());
+    check(content != nullptr, "the popup has a content item");
+    check(ai::ui::test_support::waitForCondition("the popup rows are laid out", [&] {
+        QList<QObject*> names;
+        collectItemsNamed(content, QStringLiteral("modelNameLabel"), names);
+        return names.size() == 2;
+    }, 5s), "both model rows are drawn");
+    QList<QObject*> notes;
+    collectItemsNamed(content, QStringLiteral("modelUsageIncompleteLabel"), notes);
+    int visibleNotes = 0;
+    for (QObject* note : notes) {
+        if (!flagOf(note, "visible")) continue;
+        ++visibleNotes;
+        check(note->property("text").toString().startsWith(QStringLiteral("Token usage incomplete"))
+                && note->property("text").toString().contains(QStringLiteral("Token and cost totals are incomplete.")),
+            "the popup note says the usage is incomplete");
+        checkTextFits(note, "popup usage note");
+    }
+    check(visibleNotes == 1, "exactly the gapped model row carries the note");
+    QList<QObject*> stats;
+    collectItemsNamed(content, QStringLiteral("modelStatsLabel"), stats);
+    check(stats.size() == 2, "two stats lines");
+    int recorded = 0;
+    for (QObject* line : stats) {
+        const QString text = line->property("text").toString();
+        if (text.contains(QStringLiteral("10 in / 5 out recorded"))) ++recorded;
+        else check(text.contains(QStringLiteral("10 in / 5 out")), "the clean row keeps the plain token wording");
+    }
+    check(recorded == 1, "exactly the gapped model row marks its tokens as recorded");
+    check(QMetaObject::invokeMethod(popup, "close"), "the popup closes");
+    settle();
 }
 
 } // namespace
@@ -422,6 +598,14 @@ Item {
         height: implicitHeight
         hostWindow: root.hostRef; colors: root.colorsRef
         cost: root.costRef
+    }
+    property var popupData: ({ name: "", models: [] })
+    OverviewProviderDetailsPopup {
+        objectName: "popup"
+        parent: root
+        x: 10; y: 300
+        hostWindow: root.hostRef; colors: root.colorsRef
+        providerData: root.popupData
     }
     OverviewProviderChart {
         id: chart
@@ -461,6 +645,8 @@ Item {
     std::fprintf(stderr, "[project-cost-qml] card scenarios passed\n");
     chartScenarios(root);
     std::fprintf(stderr, "[project-cost-qml] chart scenarios passed\n");
+    popupScenarios(root, window);
+    std::fprintf(stderr, "[project-cost-qml] popup scenarios passed\n");
 }
 
 // The stored compaction history of a project, seeded through a SECOND connection with the real repository (no production seam). The

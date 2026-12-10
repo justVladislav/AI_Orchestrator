@@ -47,6 +47,14 @@ public:
         ai::application::ProviderCatalogService& providerCatalogService,
         ai::application::ManifestVerificationManualHandoffReadModelService& manualHandoffReadModel,
         QObject* parent = nullptr);
+    // L4-h C1: with the composition readiness (copied into every model choice; it changes no behaviour of the controller).
+    RunController(
+        ai::application::OrchestrationService& service,
+        ai::application::ArtifactService& artifactService,
+        ai::application::ProviderCatalogService& providerCatalogService,
+        ai::application::ManifestVerificationManualHandoffReadModelService& manualHandoffReadModel,
+        bool agentAdmissionAvailable,
+        QObject* parent = nullptr);
     ~RunController() override;
 
     [[nodiscard]] QAbstractItemModel* model() noexcept;
@@ -237,6 +245,7 @@ private:
     QString lastError_;
     QVariantList agentChoices_;
     bool agentChoicesLoading_ {false};
+    const bool agentAdmissionAvailable_ {false};
     bool catalogReloadPending_ {false};
     QFutureWatcher<CatalogLoadOutcome> catalogWatcher_;
 

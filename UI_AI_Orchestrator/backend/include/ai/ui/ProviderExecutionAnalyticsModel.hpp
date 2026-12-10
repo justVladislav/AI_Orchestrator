@@ -46,7 +46,15 @@ public:
         // incomplete estimates of different executions are never normalised against each other.
         // Otherwise "cost" (largest provider = 1) or, when every cost is a known zero, "tokens".
         CostShareRole,
-        ShareBasisRole
+        ShareBasisRole,
+        // L4-h B2 (appended: no existing role id moves). A usage GAP - provider turns whose usage was never recorded - is a different
+        // fact from an unset price: usageIncomplete says that this row's tokens and cost are only what was recorded; the two counts say
+        // how many executions / turns are affected; usageCountersSaturated says a gap counter hit its ceiling (all are Backend decisions,
+        // QML never recomputes them from the token numbers).
+        UsageIncompleteRole,
+        UnrecordedUsageExecutionCountRole,
+        UnrecordedUsageTurnsRole,
+        UsageCountersSaturatedRole
     };
     Q_ENUM(Role)
 

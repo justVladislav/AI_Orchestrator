@@ -50,7 +50,15 @@ public:
         PricingEvidenceCountRole,
         IncompletePriceCountRole,
         CostShareRole,
-        ShareBasisRole
+        ShareBasisRole,
+        // L4-h B2 (appended: no existing role id moves): the combined incompleteness count (an unset price OR a usage gap, a row with both
+        // counts once; incompletePriceCount stays price-only) and the usage gap of the ledger. The Backend decides all of it.
+        IncompleteCostCountRole,
+        UsageIncompleteRole,
+        UnrecordedUsageExecutionCountRole,
+        UnrecordedUsageTurnsRole,
+        // L4-h B2 follow-up R1 (appended again): a counter of the row stopped at its ceiling.
+        UsageCountersSaturatedRole
     };
     Q_ENUM(Role)
 

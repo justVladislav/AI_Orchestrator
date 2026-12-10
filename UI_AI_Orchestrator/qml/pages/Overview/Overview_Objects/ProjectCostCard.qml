@@ -48,6 +48,10 @@ Rectangle {
     // Nothing was recorded at all. A project that has only records without price data is NOT this.
     readonly property bool nothingRecorded: available && recordedItems === 0
     readonly property bool onlyNoPriceRecords: available && recordedItems > 0 && cost.priceState === "none"
+    // L4-h B2: provider turns whose usage was never recorded - a different fact from an unset price. Both come from the Backend
+    // (usageIncomplete / incompletePriceCount); QML derives neither from token numbers. A stub without the property is "no gap".
+    readonly property bool usageGap: available && card.cost.usageIncomplete === true
+    readonly property bool priceGap: available && Number(card.cost.incompletePriceCount) > 0
     // The value is a sentence rather than one figure: drawn smaller, italic, in the warning colour, wrapped (never cut).
     readonly property bool sentence: unavailable
                                      || (available && (cost.priceIncomplete || onlyNoPriceRecords))
@@ -75,11 +79,13 @@ Rectangle {
                                               : qsTr("No recorded model executions or memory compactions yet")
         if (card.onlyNoPriceRecords)
             return qsTr("%1 memory compaction records have no price data").arg(card.cost.compactionNoneCount)
+        // The price reason is worded only when a price really is incomplete; a pure usage gap has its own lines below.
         if (card.cost.priceState === "partial")
-            return qsTr("%1 of %2 pricing entries have an incomplete price")
-                   .arg(card.cost.incompletePriceCount).arg(card.cost.pricingEvidenceCount)
+            return card.priceGap ? qsTr("%1 of %2 pricing entries have an incomplete price")
+                                   .arg(card.cost.incompletePriceCount).arg(card.cost.pricingEvidenceCount)
+                                 : ""
         if (card.cost.priceState === "unknown")
-            return qsTr("%1 items have an unknown price").arg(card.cost.incompletePriceCount)
+            return card.priceGap ? qsTr("%1 items have an unknown price").arg(card.cost.incompletePriceCount) : ""
         return ""
     }
 
@@ -147,6 +153,29 @@ Rectangle {
                 color: card.colors.textMuted
                 font.pixelSize: card.hostWindow.dp(10)
                 wrapMode: Text.Wrap
+            }
+
+            // L4-h B2: a usage gap, apart from (and in addition to) any price warning above.
+            Text {
+                objectName: "projectCostUsageIncomplete"
+                Layout.fillWidth: true
+                visible: card.usageGap
+                text: qsTr("Token usage incomplete")
+                textFormat: Text.PlainText
+                color: card.colors.warning
+                font.pixelSize: card.hostWindow.dp(11)
+                font.weight: Font.DemiBold
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                objectName: "projectCostUsageIncompleteDetail"
+                Layout.fillWidth: true
+                visible: card.usageGap
+                text: qsTr("Some provider turns have no recorded usage. Token and cost totals are incomplete.")
+                textFormat: Text.PlainText
+                color: card.colors.textMuted
+                font.pixelSize: card.hostWindow.dp(10)
+                wrapMode: Text.WordWrap
             }
 
             // The two sources are shown apart: ledger executions are not compactions, and neither is "the number of calls".

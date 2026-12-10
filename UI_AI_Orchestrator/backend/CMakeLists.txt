@@ -13,7 +13,14 @@ qt_add_library(AIOrchestrator_Backend STATIC
     src/RunWarningListModel.cpp
     src/WorkspaceContextController.cpp
     src/ProviderCatalogController.cpp
+    src/ProviderConnectionController.cpp
+    src/ProviderConnectionView.cpp
+    src/ProviderModelBrowser.cpp
+    src/ProviderAddressAdvisor.cpp
+    src/LocalRequestLimitController.cpp
     src/ProviderListModel.cpp
+    src/ModelAgentAdmissionProjection.cpp
+    src/ModelContextDeclarationProjection.cpp
     src/ModelListModel.cpp
     src/ExecutionProfileController.cpp
     src/ExecutionProfileListModel.cpp
@@ -61,7 +68,14 @@ qt_add_library(AIOrchestrator_Backend STATIC
     include/ai/ui/RunWarningListModel.hpp
     include/ai/ui/WorkspaceContextController.hpp
     include/ai/ui/ProviderCatalogController.hpp
+    include/ai/ui/ProviderConnectionController.hpp
+    include/ai/ui/ProviderConnectionView.hpp
+    include/ai/ui/ProviderModelBrowser.hpp
+    include/ai/ui/ProviderAddressAdvisor.hpp
+    include/ai/ui/LocalRequestLimitController.hpp
     include/ai/ui/ProviderListModel.hpp
+    include/ai/ui/ModelAgentAdmissionProjection.hpp
+    include/ai/ui/ModelContextDeclarationProjection.hpp
     include/ai/ui/ModelListModel.hpp
     include/ai/ui/ExecutionProfileController.hpp
     include/ai/ui/ExecutionProfileListModel.hpp
@@ -123,6 +137,10 @@ add_executable(AIOrchestrator_QtAdapter_tests
     tests/ProjectMemoryOutcomeControllerTests.cpp
     tests/ProjectCostQtTests.cpp
     tests/CompactionCoverageQtTests.cpp
+    tests/ModelAgentAdmissionQtTests.cpp
+    tests/ModelPriceDeclarationQtTests.cpp
+    tests/ModelContextDeclarationQtTests.cpp
+    tests/LocalRequestLimitQtTests.cpp
 )
 
 # Keep the Core-only test runtime away from the GUI executable. A partial Qt
@@ -145,6 +163,11 @@ target_link_libraries(AIOrchestrator_QtAdapter_tests
 target_compile_definitions(AIOrchestrator_QtAdapter_tests PRIVATE
     AI_ORCHESTRATOR_QML_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../qml"
 )
+# L4-h C1: ModelAgentAdmissionQtTests.cpp checks the runtime getter against the SAME precondition the A2 helper has (real agent adapters
+# compiled in). The definition only mirrors the option; it never switches anything on.
+if(AI_ORCHESTRATOR_BUILD_REAL_AGENT_SESSIONS)
+    target_compile_definitions(AIOrchestrator_QtAdapter_tests PRIVATE AIO_TEST_REAL_AGENT_SESSIONS=1)
+endif()
 # A1-min: ProjectCostQtTests.cpp runs the real services over the scripted sources of the core test directory
 # (ProjectCostTestSupport.hpp), the same way the follow-up Qt tests use the core fixtures.
 target_include_directories(AIOrchestrator_QtAdapter_tests PRIVATE
@@ -301,3 +324,152 @@ add_test(
     NAME AIOrchestrator_FollowUpPlanController_tests
     COMMAND AIOrchestrator_FollowUpPlanController_tests
 )
+
+# L1-5c: the Qt adapter of the connection check (ProviderConnectionController) and its bridge wiring. Headless: QCoreApplication and the
+# event loop only (no QML, no GUI scene, no QtTest). The controller is driven over the core fakes (a controllable discovery port, the
+# real catalog/credential services over synchronised in-memory repositories, the accepted RealModelDiscovery over a fake IHttpClient), so
+# the fake headers are used from the core test directory. No network, no OS credential store, no socket.
+add_executable(AIOrchestrator_ProviderConnectionController_tests
+    tests/ProviderConnectionControllerTests.cpp
+    tests/ProviderConnectionBridgeTests.cpp
+)
+set_target_properties(AIOrchestrator_ProviderConnectionController_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/provider-connection-tests"
+)
+target_include_directories(AIOrchestrator_ProviderConnectionController_tests
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../First_AI_Agents/First_AI_Agents/tests/Unit"
+)
+target_compile_features(AIOrchestrator_ProviderConnectionController_tests PRIVATE cxx_std_20)
+target_link_libraries(AIOrchestrator_ProviderConnectionController_tests
+    PRIVATE
+        AIOrchestrator_Backend
+        Qt6::Core
+)
+add_custom_command(TARGET AIOrchestrator_ProviderConnectionController_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Core>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderConnectionController_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Gui>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderConnectionController_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Concurrent>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderConnectionController_tests>"
+)
+add_test(
+    NAME AIOrchestrator_ProviderConnectionController_tests
+    COMMAND AIOrchestrator_ProviderConnectionController_tests
+)
+set_tests_properties(AIOrchestrator_ProviderConnectionController_tests PROPERTIES TIMEOUT 180)
+
+# L1-6b: the read-only model browser (ProviderModelBrowser) over a real connection controller and the real catalog service. Its OWN main and
+# its OWN executable: the earlier connection test set and its main are not changed. Headless (QCoreApplication only); the fake headers of
+# the core test directory are used as they are. No network, no OS credential store, no socket; the bridge case uses its own temporary files.
+add_executable(AIOrchestrator_ProviderModelBrowser_tests
+    tests/ProviderModelBrowserMain.cpp
+    tests/ProviderModelBrowserTests.cpp
+)
+set_target_properties(AIOrchestrator_ProviderModelBrowser_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/provider-model-browser-tests"
+)
+target_include_directories(AIOrchestrator_ProviderModelBrowser_tests
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../First_AI_Agents/First_AI_Agents/tests/Unit"
+)
+target_compile_features(AIOrchestrator_ProviderModelBrowser_tests PRIVATE cxx_std_20)
+target_link_libraries(AIOrchestrator_ProviderModelBrowser_tests
+    PRIVATE
+        AIOrchestrator_Backend
+        Qt6::Core
+)
+add_custom_command(TARGET AIOrchestrator_ProviderModelBrowser_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Core>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderModelBrowser_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Gui>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderModelBrowser_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Concurrent>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderModelBrowser_tests>"
+)
+add_test(
+    NAME AIOrchestrator_ProviderModelBrowser_tests
+    COMMAND AIOrchestrator_ProviderModelBrowser_tests
+)
+set_tests_properties(AIOrchestrator_ProviderModelBrowser_tests PROPERTIES TIMEOUT 180)
+
+# L1-6c: the stateless address hint (ProviderAddressAdvisor) over the real Application address functions, the real Qt catalog controller and
+# service over in-memory repositories, and a real heap bridge. Its OWN main and its OWN executable; no shared test helper and no earlier test
+# file is used or changed. Headless (QCoreApplication only); no network, no socket, no OS credential store, no HTTP.
+add_executable(AIOrchestrator_ProviderAddressAdvisor_tests
+    tests/ProviderAddressAdvisorMain.cpp
+    tests/ProviderAddressAdvisorTests.cpp
+)
+set_target_properties(AIOrchestrator_ProviderAddressAdvisor_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/provider-address-advisor-tests"
+)
+target_compile_features(AIOrchestrator_ProviderAddressAdvisor_tests PRIVATE cxx_std_20)
+target_link_libraries(AIOrchestrator_ProviderAddressAdvisor_tests
+    PRIVATE
+        AIOrchestrator_Backend
+        Qt6::Core
+)
+add_custom_command(TARGET AIOrchestrator_ProviderAddressAdvisor_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Core>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderAddressAdvisor_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Gui>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderAddressAdvisor_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Concurrent>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_ProviderAddressAdvisor_tests>"
+)
+add_test(
+    NAME AIOrchestrator_ProviderAddressAdvisor_tests
+    COMMAND AIOrchestrator_ProviderAddressAdvisor_tests
+)
+set_tests_properties(AIOrchestrator_ProviderAddressAdvisor_tests PROPERTIES TIMEOUT 120)
+
+# L1-5d: the product chain Qt -> coordinator -> RealModelDiscovery -> HttpClient against this test's OWN slow loopback server (Winsock),
+# to measure the latency of a logical cancel, of the worker drain and of the synchronous destruction of a controller / a bridge while a real
+# HTTP response is held open. Registered ONLY on Windows with real providers (the stand is Winsock, the chain needs the real adapter): elsewhere
+# the target does not exist - never an empty main reported as a pass. The existing core tests directory is used for the accepted fake headers.
+if(WIN32 AND AI_ORCHESTRATOR_BUILD_REAL_PROVIDERS AND TARGET AIOrchestrator_Backend)
+    add_executable(AIOrchestrator_ProviderConnectionRuntimeLoopback_tests
+        tests/ProviderConnectionRuntimeLoopbackTests.cpp
+        tests/ProviderConnectionRuntimeLoopbackServer.cpp
+    )
+    set_target_properties(AIOrchestrator_ProviderConnectionRuntimeLoopback_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/provider-connection-runtime-loopback-tests"
+    )
+    target_include_directories(AIOrchestrator_ProviderConnectionRuntimeLoopback_tests
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../First_AI_Agents/First_AI_Agents/tests/Unit"
+    )
+    target_compile_features(AIOrchestrator_ProviderConnectionRuntimeLoopback_tests PRIVATE cxx_std_20)
+    target_link_libraries(AIOrchestrator_ProviderConnectionRuntimeLoopback_tests
+        PRIVATE
+            AIOrchestrator_Backend
+            Qt6::Core
+            ws2_32
+    )
+    add_custom_command(TARGET AIOrchestrator_ProviderConnectionRuntimeLoopback_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Qt6::Core>"
+            "$<TARGET_FILE_DIR:AIOrchestrator_ProviderConnectionRuntimeLoopback_tests>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Qt6::Gui>"
+            "$<TARGET_FILE_DIR:AIOrchestrator_ProviderConnectionRuntimeLoopback_tests>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Qt6::Concurrent>"
+            "$<TARGET_FILE_DIR:AIOrchestrator_ProviderConnectionRuntimeLoopback_tests>"
+    )
+    add_test(
+        NAME AIOrchestrator_ProviderConnectionRuntimeLoopback_tests
+        COMMAND AIOrchestrator_ProviderConnectionRuntimeLoopback_tests
+    )
+    set_tests_properties(AIOrchestrator_ProviderConnectionRuntimeLoopback_tests PROPERTIES TIMEOUT 180)
+endif()

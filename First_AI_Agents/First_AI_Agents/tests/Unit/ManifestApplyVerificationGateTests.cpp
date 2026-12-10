@@ -27,10 +27,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1349,6 +1351,291 @@ void testReadOnlyEvaluatorMatchesApproveApplyDecisions()
     }
 }
 
+// ---------------------------------------------------------------------
+// L6-B-T (section 210): TWO independent Create proposals of ONE verified Manifest Run, approved and applied one after the
+// other through the real gate, the real ChangeSetApplyService and the real post-apply provenance. Nothing is mocked: the
+// states, approval records, target files and provenance reports below are all produced by approve()/apply() themselves.
+// ---------------------------------------------------------------------
+
+std::string readWholeFile(const fs::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    req(static_cast<bool>(in), "could not open a file the scenario expected to exist");
+    std::ostringstream content;
+    content << in.rdbuf();
+    return content.str();
+}
+
+std::set<std::string> topLevelNames(const fs::path& directory)
+{
+    std::set<std::string> names;
+    for (const auto& entry : fs::directory_iterator(directory)) names.insert(entry.path().filename().string());
+    return names;
+}
+
+// The value of a "Key: value" line of a provenance report.
+std::string reportLineValue(const std::string& report, const std::string& key)
+{
+    const std::string needle = key + ": ";
+    const auto at = report.find(needle);
+    req(at != std::string::npos, "a provenance report line is missing");
+    const auto end = report.find('\n', at);
+    return report.substr(at + needle.size(), end == std::string::npos ? std::string::npos : end - at - needle.size());
+}
+
+// The proposal ids listed under "Applied proposal IDs:" (a set: the order of the Run's proposals is not an identity).
+std::set<std::string> reportAppliedIds(const std::string& report)
+{
+    const std::string header = "Applied proposal IDs:\n";
+    const auto at = report.find(header);
+    req(at != std::string::npos, "the provenance report has no applied-proposal list");
+    std::istringstream lines(report.substr(at + header.size()));
+    std::set<std::string> ids;
+    std::string line;
+    while (std::getline(lines, line) && line.rfind("- ", 0) == 0) ids.insert(line.substr(2));
+    return ids;
+}
+
+std::vector<Artifact> provenanceReports(Fixture& fx)
+{
+    const auto listed = fx.artifacts.listArtifacts("r1");
+    req(listed.success(), "listing the Run's artifacts failed");
+    std::vector<Artifact> reports;
+    for (const auto& artifact : listed.value()) {
+        if (artifact.name == "manifest-workspace-apply-provenance.md") reports.push_back(artifact);
+    }
+    return reports;
+}
+
+void requireSameVerificationIdentity(
+    const ManifestProposalSetVerification& expected, const ManifestProposalSetVerification& actual, const std::string& when)
+{
+    const auto same = [&when](bool condition, const char* field) {
+        if (!condition) throw std::runtime_error(std::string("the verification identity changed (") + field + ") " + when);
+    };
+    same(expected.schemaVersion == actual.schemaVersion, "schemaVersion");
+    same(expected.workspaceIdentity == actual.workspaceIdentity, "workspaceIdentity");
+    same(expected.baselineFingerprint == actual.baselineFingerprint, "baselineFingerprint");
+    same(expected.overlayFingerprint == actual.overlayFingerprint, "overlayFingerprint");
+    same(expected.orderedProposalIds == actual.orderedProposalIds, "orderedProposalIds");
+    same(expected.orderedProposalContentHashes == actual.orderedProposalContentHashes, "orderedProposalContentHashes");
+    same(expected.proposalSafetyStatus == actual.proposalSafetyStatus, "proposalSafetyStatus");
+    same(expected.buildLintTestStatus == actual.buildLintTestStatus, "buildLintTestStatus");
+    same(expected.acceptanceStatus == actual.acceptanceStatus, "acceptanceStatus");
+}
+
+ManifestWorkLedgerEntry requireLedgerEntry(Fixture& fx)
+{
+    const auto entry = fx.ledger.findEntry("r1");
+    req(entry.success() && entry.value().has_value() && entry.value()->verification.has_value(),
+        "the Work Ledger entry with its verification must exist");
+    return *entry.value();
+}
+
+void testTwoIndependentCreatesApplyOneAfterTheOtherThroughTheRealGate()
+{
+    const auto check = [](bool condition, const std::string& message) {
+        if (!condition) throw std::runtime_error(message);
+    };
+    // The LF of each seed travels through the JSON proposal as the two characters backslash + n (built from 0x5C so that no
+    // escape sequence is ever spelled in this source).
+    const std::string jsonLf = std::string(1, static_cast<char>(0x5C)) + "n";
+    const std::string alphaBody = "L6ALPHA-7D2E4B91";
+    const std::string bravoBody = "L6BRAVO-93C0A5E8";
+    const std::string alphaBytes = alphaBody + "\n";
+    const std::string bravoBytes = bravoBody + "\n";
+    const std::string alphaPath = "result-alpha.txt";
+    const std::string bravoPath = "result-bravo.txt";
+    // The values section 208.2 recorded for these two seeds.
+    check(alphaBytes.size() == 17 && bravoBytes.size() == 17, "the seed lengths are not the recorded 17 bytes");
+    check(sha256Hex(alphaBytes) == "b4c2e71320fb9f29c935081543f0251463d6eec1178424da21af7d71f88ac8d2",
+        "the alpha seed hash is not the recorded one");
+    check(sha256Hex(bravoBytes) == "ae8560e082caa343885e5565baa1a397b323cf69baad3d45d0062b88efab768e",
+        "the bravo seed hash is not the recorded one");
+
+    Fixture fx;
+    auto proposals = fx.makeProposalService();
+    fx.seedRun("r1", kExecutionManifestWorkflowId);
+    const auto alphaId = fx.createReadyProposal(proposals, "r1", alphaPath, alphaBody + jsonLf);
+    const auto bravoId = fx.createReadyProposal(proposals, "r1", bravoPath, bravoBody + jsonLf);
+    check(alphaId != bravoId, "the two proposals must be distinct");
+
+    // What each proposal really stores (the bytes Apply will write), compared with its own seed and not with the other.
+    const auto alphaChanges = proposals.listChanges(alphaId);
+    const auto bravoChanges = proposals.listChanges(bravoId);
+    req(alphaChanges.success() && bravoChanges.success(), "listChanges failed");
+    check(alphaChanges.value().size() == 1 && bravoChanges.value().size() == 1, "each proposal must carry exactly one change");
+    check(alphaChanges.value().front().operation == FileChangeOperation::Create
+            && bravoChanges.value().front().operation == FileChangeOperation::Create,
+        "both changes must be Create");
+    check(alphaChanges.value().front().relativePath == fs::path(alphaPath)
+            && bravoChanges.value().front().relativePath == fs::path(bravoPath),
+        "each proposal must target its own file");
+    const auto alphaStored = proposals.readProposedContent(alphaId, alphaChanges.value().front().changeId);
+    const auto bravoStored = proposals.readProposedContent(bravoId, bravoChanges.value().front().changeId);
+    req(alphaStored.success() && bravoStored.success(), "readProposedContent failed");
+    check(alphaStored.value() == alphaBytes && bravoStored.value() == bravoBytes,
+        "a proposal does not store exactly its seed bytes with the LF");
+    check(alphaStored.value() != bravoBytes && bravoStored.value() != alphaBytes, "the proposals' bytes are swapped");
+
+    // ONE immutable combined identity over both proposals, and the two task dispositions the ledger records for them.
+    const auto alphaHash = testComputeContentHash(alphaId, alphaChanges.value(), proposals);
+    const auto bravoHash = testComputeContentHash(bravoId, bravoChanges.value(), proposals);
+    fx.seedLedgerEntry("r1", makePassingVerification({alphaId, bravoId}, {alphaHash, bravoHash}));
+    const ManifestWorkLedgerEntry ledgerBefore = requireLedgerEntry(fx);
+    const ManifestProposalSetVerification identityBefore = *ledgerBefore.verification;
+
+    // Step 1: nothing applied yet; the gate admits both members of the set.
+    check(topLevelNames(fx.projectDir.path).empty(), "the workspace must start empty");
+    check(!fs::exists(fx.projectDir.path / alphaPath) && !fs::exists(fx.projectDir.path / bravoPath), "a target exists before Apply");
+    auto gate = fx.makeGate(proposals);
+    auto applyService = fx.makeApplyService(&gate);
+    for (const auto& id : {alphaId, bravoId}) {
+        const auto eligibility = gate.evaluate(id);
+        check(eligibility.allowed && eligibility.reasonCode == ManifestApplyVerificationGate::kEligibleCode,
+            "the gate must admit every member of the verified set before the first Apply");
+        const auto proposal = proposals.findChangeSet(id);
+        check(proposal.success() && proposal.value().state == ChangeSetState::ReadyForReview, "a proposal is not ReadyForReview");
+        const auto approval = fx.approvals.findApproval(id);
+        check(approval.success() && !approval.value().has_value(), "an approval exists before any approve()");
+    }
+    const std::string baselineFingerprint = fixtureBaselineFingerprint();
+
+    // Step 2: the REAL approve and apply of alpha only.
+    check(applyService.approve(alphaId).success(), "approve(alpha) failed");
+    const auto appliedAlpha = applyService.apply(alphaId);
+    check(appliedAlpha.success(), "apply(alpha) failed");
+    check(appliedAlpha.value().appliedCount == 1, "apply(alpha) did not report exactly one operation");
+    check(!appliedAlpha.value().provenanceErrorCode.has_value(), "apply(alpha) reported a provenance error");
+    const auto alphaState = proposals.findChangeSet(alphaId);
+    const auto bravoStateMid = proposals.findChangeSet(bravoId);
+    check(alphaState.success() && alphaState.value().state == ChangeSetState::Applied, "alpha is not Applied");
+    check(bravoStateMid.success() && bravoStateMid.value().state == ChangeSetState::ReadyForReview, "bravo left ReadyForReview");
+    const auto alphaApproval = fx.approvals.findApproval(alphaId);
+    check(alphaApproval.success() && alphaApproval.value().has_value(), "alpha has no approval record");
+    const ApprovalRecord alphaRecord = *alphaApproval.value();
+    check(alphaRecord.appliedAt.has_value() && alphaRecord.applyResult == std::optional<std::string>("applied")
+            && !alphaRecord.applyErrorCode.has_value(),
+        "alpha's approval record does not say applied");
+    check(alphaRecord.applyHashLog.size() == 1 && alphaRecord.applyHashLog.front().relativePath == fs::path(alphaPath)
+            && !alphaRecord.applyHashLog.front().originalHash.has_value()
+            && alphaRecord.applyHashLog.front().newHash == std::optional<std::string>(sha256Hex(alphaBytes)),
+        "alpha's hash log is wrong");
+    check(fx.approvals.findApproval(bravoId).value().has_value() == false, "bravo got an approval before its own approve()");
+    check(readWholeFile(fx.projectDir.path / alphaPath) == alphaBytes, "alpha's file bytes are wrong");
+    check(!fs::exists(fx.projectDir.path / bravoPath), "bravo's target exists before bravo's Apply");
+    check(topLevelNames(fx.projectDir.path) == std::set<std::string> {alphaPath}, "the workspace holds more than alpha's file");
+    // The very same identity still stands and the gate still admits bravo; it refuses alpha as a NEW target (no second Apply).
+    requireSameVerificationIdentity(identityBefore, *requireLedgerEntry(fx).verification, "after the first Apply");
+    const auto bravoAfterAlpha = gate.evaluate(bravoId);
+    check(bravoAfterAlpha.allowed && bravoAfterAlpha.reasonCode == ManifestApplyVerificationGate::kEligibleCode,
+        "the gate must still admit bravo after alpha was applied");
+    const auto alphaAgain = gate.evaluate(alphaId);
+    check(!alphaAgain.allowed && alphaAgain.reasonCode == "proposal.not_ready", "an Applied alpha must not be admitted as a target");
+
+    // Step 3: the first provenance report, identified by its artifact id and read by it.
+    const auto firstReports = provenanceReports(fx);
+    check(firstReports.size() == 1, "exactly one provenance report must exist after the first Apply");
+    const std::string firstReportId = firstReports.front().id;
+    const auto firstContent = fx.artifacts.getArtifactContent(firstReportId);
+    req(firstContent.success(), "the first provenance report could not be read");
+    const std::string firstReportBytes = firstContent.value();
+    check(reportLineValue(firstReportBytes, "Classification") == "applied_proposal_set", "report 1 is not applied_proposal_set");
+    check(reportAppliedIds(firstReportBytes) == std::set<std::string> {alphaId}, "report 1 does not list alpha alone");
+    check(firstReportBytes.find(bravoId) == std::string::npos, "report 1 mentions bravo");
+    check(reportLineValue(firstReportBytes, "Baseline fingerprint") == baselineFingerprint, "report 1 baseline fingerprint is wrong");
+    const auto diskAfterAlpha = WorkspaceBaselineProvenance::capture(WorkspaceReadPolicy::secureDefaults(fx.projectDir.path));
+    req(diskAfterAlpha.success(), "capturing the alpha-only workspace failed");
+    const std::string alphaOnlyFingerprint = diskAfterAlpha.value().fingerprint;
+    check(alphaOnlyFingerprint != baselineFingerprint, "the alpha-only workspace has the baseline fingerprint");
+    check(reportLineValue(firstReportBytes, "Current fingerprint") == alphaOnlyFingerprint, "report 1 fingerprint is not the alpha-only disk");
+    check(alphaRecord.postApplyWorkspaceFingerprint == std::optional<std::string>(alphaOnlyFingerprint),
+        "alpha's approval fingerprint is not the alpha-only disk");
+
+    // Step 4: the REAL approve and apply of bravo with the same services, the same gate and the original identity.
+    check(applyService.approve(bravoId).success(), "approve(bravo) failed");
+    const auto appliedBravo = applyService.apply(bravoId);
+    check(appliedBravo.success(), "apply(bravo) failed");
+    check(appliedBravo.value().appliedCount == 1, "apply(bravo) did not report exactly one operation");
+    check(!appliedBravo.value().provenanceErrorCode.has_value(), "apply(bravo) reported a provenance error");
+    const auto alphaFinal = proposals.findChangeSet(alphaId);
+    const auto bravoFinal = proposals.findChangeSet(bravoId);
+    check(alphaFinal.success() && alphaFinal.value().state == ChangeSetState::Applied
+            && bravoFinal.success() && bravoFinal.value().state == ChangeSetState::Applied,
+        "both proposals must be Applied");
+    const auto bravoApproval = fx.approvals.findApproval(bravoId);
+    check(bravoApproval.success() && bravoApproval.value().has_value(), "bravo has no approval record");
+    const ApprovalRecord bravoRecord = *bravoApproval.value();
+    check(bravoRecord.appliedAt.has_value() && bravoRecord.applyResult == std::optional<std::string>("applied")
+            && !bravoRecord.applyErrorCode.has_value(),
+        "bravo's approval record does not say applied");
+    check(bravoRecord.applyHashLog.size() == 1 && bravoRecord.applyHashLog.front().relativePath == fs::path(bravoPath)
+            && !bravoRecord.applyHashLog.front().originalHash.has_value()
+            && bravoRecord.applyHashLog.front().newHash == std::optional<std::string>(sha256Hex(bravoBytes)),
+        "bravo's hash log is wrong");
+    // Alpha's record is exactly what it was after the first Apply.
+    const auto alphaRecordLater = fx.approvals.findApproval(alphaId);
+    check(alphaRecordLater.success() && alphaRecordLater.value().has_value(), "alpha's approval record vanished");
+    check(alphaRecordLater.value()->snapshotHash == alphaRecord.snapshotHash
+            && alphaRecordLater.value()->approvedAt == alphaRecord.approvedAt
+            && alphaRecordLater.value()->appliedAt == alphaRecord.appliedAt
+            && alphaRecordLater.value()->applyResult == alphaRecord.applyResult
+            && alphaRecordLater.value()->postApplyWorkspaceFingerprint == alphaRecord.postApplyWorkspaceFingerprint
+            && alphaRecordLater.value()->applyHashLog.size() == 1
+            && alphaRecordLater.value()->applyHashLog.front().newHash == alphaRecord.applyHashLog.front().newHash,
+        "alpha's approval record was rewritten by the second Apply");
+    check(readWholeFile(fx.projectDir.path / alphaPath) == alphaBytes && readWholeFile(fx.projectDir.path / bravoPath) == bravoBytes,
+        "the two files do not hold exactly their seed bytes");
+    check(topLevelNames(fx.projectDir.path) == (std::set<std::string> {alphaPath, bravoPath}), "the workspace holds an unexpected file");
+    requireSameVerificationIdentity(identityBefore, *requireLedgerEntry(fx).verification, "after the second Apply");
+    const ManifestWorkLedgerEntry ledgerAfter = requireLedgerEntry(fx);
+    check(ledgerAfter.baselineFingerprint == ledgerBefore.baselineFingerprint && ledgerAfter.runId == ledgerBefore.runId
+            && ledgerAfter.taskDispositions.size() == ledgerBefore.taskDispositions.size(),
+        "the ledger entry's own identity changed");
+
+    // Step 5: two DISTINCT reports now; the first is byte-for-byte what it was, the new one lists both.
+    const auto secondReports = provenanceReports(fx);
+    check(secondReports.size() == 2, "exactly two provenance reports must exist after the second Apply");
+    std::set<std::string> reportIds;
+    for (const auto& report : secondReports) reportIds.insert(report.id);
+    check(reportIds.size() == 2 && reportIds.count(firstReportId) == 1, "the two reports must be distinct and include the first");
+    const auto firstContentLater = fx.artifacts.getArtifactContent(firstReportId);
+    req(firstContentLater.success(), "the first provenance report could not be read again");
+    check(firstContentLater.value() == firstReportBytes, "the first provenance report changed after the second Apply");
+    std::string secondReportId;
+    for (const auto& id : reportIds) if (id != firstReportId) secondReportId = id;
+    const auto secondContent = fx.artifacts.getArtifactContent(secondReportId);
+    req(secondContent.success(), "the second provenance report could not be read");
+    const std::string& secondReportBytes = secondContent.value();
+    check(reportLineValue(secondReportBytes, "Classification") == "applied_proposal_set", "report 2 is not applied_proposal_set");
+    check(reportAppliedIds(secondReportBytes) == (std::set<std::string> {alphaId, bravoId}), "report 2 does not list exactly both proposals");
+    check(reportLineValue(secondReportBytes, "Baseline fingerprint") == baselineFingerprint, "report 2 baseline fingerprint is wrong");
+    const auto diskAfterBravo = WorkspaceBaselineProvenance::capture(WorkspaceReadPolicy::secureDefaults(fx.projectDir.path));
+    req(diskAfterBravo.success(), "capturing the final workspace failed");
+    const std::string finalFingerprint = diskAfterBravo.value().fingerprint;
+    check(finalFingerprint != alphaOnlyFingerprint && finalFingerprint != baselineFingerprint, "the final fingerprint equals an earlier one");
+    check(reportLineValue(secondReportBytes, "Current fingerprint") == finalFingerprint, "report 2 fingerprint is not the two-file disk");
+    check(bravoRecord.postApplyWorkspaceFingerprint == std::optional<std::string>(finalFingerprint),
+        "bravo's approval fingerprint is not the two-file disk");
+    // The first report and alpha's audit stay a snapshot of the alpha-only disk: they are not refreshed.
+    check(reportLineValue(firstContentLater.value(), "Current fingerprint") == alphaOnlyFingerprint
+            && alphaRecordLater.value()->postApplyWorkspaceFingerprint == std::optional<std::string>(alphaOnlyFingerprint),
+        "the first report or alpha's audit was refreshed");
+    for (const std::string heading : {"Unexpected added paths", "Unexpected modified paths", "Unexpected deleted paths"}) {
+        check(firstReportBytes.find(heading + ":\n- none\n") != std::string::npos
+                && secondReportBytes.find(heading + ":\n- none\n") != std::string::npos,
+            "a provenance report lists unexpected paths: " + heading);
+    }
+
+    // Everything above held: only now is the named success marker printed (the raw log ties to this line).
+    std::cout << "L6-B-T SEQUENTIAL-APPLY SCENARIO PASSED"
+              << " alphaId=" << alphaId << " bravoId=" << bravoId
+              << " alphaSha=" << sha256Hex(alphaBytes) << " bravoSha=" << sha256Hex(bravoBytes)
+              << " report1=" << firstReportId << " report2=" << secondReportId
+              << " fp0=" << baselineFingerprint << " fp1=" << alphaOnlyFingerprint << " fp2=" << finalFingerprint
+              << " overlay=" << identityBefore.overlayFingerprint << std::endl;
+}
+
 } // namespace
 
 int runManifestApplyVerificationGateTests()
@@ -1389,5 +1676,6 @@ int runManifestApplyVerificationGateTests()
     testDeniedApplyRecordsNoApprovalSuccessButLeavesNoWorkspaceChange();
     testEligibleProposalStillAppliesSuccessfullyWithGateWired();
     testReadOnlyEvaluatorMatchesApproveApplyDecisions();
+    testTwoIndependentCreatesApplyOneAfterTheOtherThroughTheRealGate();
     return 0;
 }

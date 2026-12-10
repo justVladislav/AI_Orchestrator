@@ -96,13 +96,27 @@ ColumnLayout {
         if (usage.priceState === "none") return qsTranslate("ManifestPanel", "No executions")
         let cost
         if (usage.priceState === "known") cost = usage.costText
-        else if (usage.priceState === "partial")
-            cost = qsTranslate("ManifestPanel", "incomplete estimate: %1 recorded, total unknown (some price unset for %n execution(s))", "",
-                        Number(usage.unknownPriceExecutions)).arg(usage.costText)
+        else if (usage.priceState === "partial") {
+            // The price reason is named only when a price really is unset: a pure usage gap is not an unset price.
+            if (Number(usage.unknownPriceExecutions) > 0)
+                cost = qsTranslate("ManifestPanel", "incomplete estimate: %1 recorded, total unknown (some price unset for %n execution(s))", "",
+                            Number(usage.unknownPriceExecutions)).arg(usage.costText)
+            else
+                cost = qsTranslate("ManifestPanel", "incomplete estimate: %1 recorded, total unknown").arg(usage.costText)
+        }
+        else if (Number(usage.unknownPriceExecutions) === 0)
+            // Nothing is priced, yet no price is unset either (the Backend reports 0 such executions): the usage gap makes the TOTAL unknown.
+            cost = qsTranslate("ManifestPanel", "cost unknown")
         else cost = qsTranslate("ManifestPanel", "price unknown")
+        // A usage gap makes the token numbers only what was recorded (the Backend decides it: usage.usageIncomplete).
+        const gap = usage.usageIncomplete === true
         let text = qsTranslate("ManifestPanel", "%n execution(s)", "", Number(usage.executions))
-                   + " · " + qsTranslate("ManifestPanel", "%1 in / %2 out").arg(usage.inputTokens).arg(usage.outputTokens)
+                   + " · " + (gap ? qsTranslate("ManifestPanel", "%1 in / %2 out recorded") : qsTranslate("ManifestPanel", "%1 in / %2 out"))
+                         .arg(usage.inputTokens).arg(usage.outputTokens)
                    + " · " + cost
+        if (gap)
+            text += " · " + qsTranslate("ManifestPanel", "Token usage incomplete")
+                    + ". " + qsTranslate("ManifestPanel", "Some provider turns have no recorded usage. Token and cost totals are incomplete.")
         if (usage.failed > 0) {
             text += " · " + qsTranslate("ManifestPanel", "%1 failed").arg(usage.failed)
             if (usage.interrupted > 0) text += " (" + qsTranslate("ManifestPanel", "%1 interrupted").arg(usage.interrupted) + ")"

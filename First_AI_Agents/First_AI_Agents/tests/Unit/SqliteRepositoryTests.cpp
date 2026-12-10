@@ -14,6 +14,7 @@
 #include "ai/application/projects/WorkspaceContextService.hpp"
 #include "ai/infrastructure/FileArtifactStore.hpp"
 #include "ai/infrastructure/SqliteRepositories.hpp"
+#include "SqliteSchema.hpp"
 
 // Native SQLite only; this test must build without the Qt SDK exactly like
 // the Persistence target it exercises.
@@ -2873,7 +2874,14 @@ std::string schemaVersionIs(const fs::path& databasePath, int version)
 }
 
 // The schema version a database that opened successfully ends at.
-constexpr int kLatestSchemaVersion = 75;
+constexpr int kLatestSchemaVersion = ai::infrastructure::sqlite_detail::supportedSchemaVersion;
+
+// L2-1: the old-shape fixtures below are RECONSTRUCTED from the current database (they are not released v58/v64 files) by dropping rate
+// columns of `models`. Step 78 added models.price_declaration, whose CHECK refers to all ten rate columns, and SQLite refuses to drop a column
+// that another column's CHECK uses. So a reconstruction that drops a rate column first removes this LATER column (its own CHECK goes with it)
+// in the test's own temporary database; the reopen then runs step 78 again and re-adds it as 'unspecified' for every row. A failing DROP is a
+// failing fixture (the statements run in one rawSql call and the caller requires an empty error), never a skipped setup.
+constexpr const char* kDropLaterModelPriceDeclaration = "ALTER TABLE models DROP COLUMN price_declaration;";
 
 // The same probe for a single numeric value: empty when `expression` evaluates to `expected`.
 std::string sqlValueIs(const fs::path& databasePath, const std::string& expression, long long expected)
@@ -2881,6 +2889,16 @@ std::string sqlValueIs(const fs::path& databasePath, const std::string& expressi
     const std::string sql = "SELECT CASE WHEN (" + expression + ") = " + std::to_string(expected)
         + " THEN 1 ELSE abs(-9223372036854775808) END;";
     return rawSql(databasePath, sql.c_str());
+}
+
+// Empty when `models` has exactly `expectedModels` rows and ALL of them hold the Unspecified declaration: what the reopen of a reconstructed
+// old-shape fixture must give back, because step 78 never declares anybody Free (see kDropLaterModelPriceDeclaration).
+std::string everyModelIsUnspecified(const fs::path& databasePath, long long expectedModels)
+{
+    return sqlValueIs(databasePath,
+        "SELECT count(*) FROM models WHERE typeof(price_declaration)='text' AND price_declaration='unspecified' "
+        "AND (SELECT count(*) FROM models) = " + std::to_string(expectedModels),
+        expectedModels);
 }
 
 // Run warnings (schema step 68). An artifact store that loses every write: the Mock workflow then ends Completed with NO artifact
@@ -3189,17 +3207,22 @@ void testModelLongContextInvariantIsEnforcedByTheMigrationAndEveryRead()
         TemporaryPersistenceWorkspace workspace;
         seed(workspace);
         require(rawSql(workspace.databasePath,
+                    (std::string(kDropLaterModelPriceDeclaration) +
                     "ALTER TABLE models DROP COLUMN long_context_threshold_input_tokens;"
                     "ALTER TABLE models DROP COLUMN long_context_cache_read_price_micros_per_million_tokens;"
                     "UPDATE models SET long_context_input_price_micros_per_million_tokens = 0, "
                     "long_context_output_price_micros_per_million_tokens = 0, "
                     "long_context_cache_write_price_micros_per_million_tokens = 0;"
-                    "PRAGMA user_version = 58;").empty(),
+                    "PRAGMA user_version = 58;").c_str()).empty(),
             "Could not simulate a partial database with no stored prices");
+        require(!rawSql(workspace.databasePath, "SELECT price_declaration FROM models;").empty(),
+            "The reconstruction must really have removed the later price_declaration column");
         require(SqliteDatabase::open(workspace.databasePath).success(),
             "A partial database whose rows are consistent must migrate");
         require(schemaVersionIs(workspace.databasePath, kLatestSchemaVersion).empty(),
             "It must reach the latest schema");
+        require(everyModelIsUnspecified(workspace.databasePath, 2).empty(),
+            "The reopen must give both models the Unspecified declaration back");
     }
 
     // 3b. A negative stored value (a database whose long-context column was created WITHOUT the
@@ -3208,12 +3231,13 @@ void testModelLongContextInvariantIsEnforcedByTheMigrationAndEveryRead()
         TemporaryPersistenceWorkspace workspace;
         const Fixture fixture = seed(workspace);
         require(rawSql(workspace.databasePath,
+                    (std::string(kDropLaterModelPriceDeclaration) +
                     "ALTER TABLE models DROP COLUMN long_context_input_price_micros_per_million_tokens;"
                     "ALTER TABLE models ADD COLUMN long_context_input_price_micros_per_million_tokens "
                     "INTEGER NOT NULL DEFAULT 0;"
                     "UPDATE models SET long_context_input_price_micros_per_million_tokens = -1 "
                     "WHERE api_model_id = 'tiered-model';"
-                    "PRAGMA user_version = 58;").empty(),
+                    "PRAGMA user_version = 58;").c_str()).empty(),
             "Could not simulate a database with an unchecked negative long-context price");
         const std::string message = refusedWithCode(workspace.databasePath, "migration.v59_failed",
             "The v59 migration must refuse a negative long-context value");
@@ -3396,7 +3420,7 @@ void testModelLongContextPricingPersistsAndMigratesV58ToV59()
     }
     require(readModel(tieredId).longContextPricing == tier, "The restored tier was lost");
 
-    const std::string rewindAll =
+    const std::string rewindAll = std::string(kDropLaterModelPriceDeclaration) +
         "ALTER TABLE models DROP COLUMN long_context_threshold_input_tokens;"
         "ALTER TABLE models DROP COLUMN long_context_input_price_micros_per_million_tokens;"
         "ALTER TABLE models DROP COLUMN long_context_output_price_micros_per_million_tokens;"
@@ -3410,10 +3434,14 @@ void testModelLongContextPricingPersistsAndMigratesV58ToV59()
     require(!rawSql(workspace.databasePath,
                 "SELECT long_context_threshold_input_tokens FROM models;").empty(),
         "The rewind must really have removed the tier columns");
+    require(!rawSql(workspace.databasePath, "SELECT price_declaration FROM models;").empty(),
+        "The reconstruction must really have removed the later price_declaration column (and its CHECK) first");
     {
         const auto migrated = SqliteDatabase::open(workspace.databasePath);
         require(migrated.success(), "A v58 database did not migrate to v59");
     }
+    require(everyModelIsUnspecified(workspace.databasePath, 2).empty(),
+        "The reopen must give both models the Unspecified declaration back (a row is never declared Free by a migration)");
     // The migration recorded the new version (an integer-overflow error is the failure signal).
     require(rawSql(workspace.databasePath,
                 "SELECT CASE WHEN (SELECT user_version FROM pragma_user_version) >= 59 "
@@ -3459,16 +3487,20 @@ void testModelLongContextPricingPersistsAndMigratesV58ToV59()
     require(readModel(tieredId).longContextPricing == tier,
         "Re-running the migration lost a stored tier");
 
-    // Partial: only the missing columns are added; the surviving ones keep their values.
+    // Partial: only the missing columns are added; the surviving ones keep their values. (The reopen above re-added price_declaration, so it
+    // is removed again before a rate column can be dropped.)
     require(rawSql(workspace.databasePath,
+                (std::string(kDropLaterModelPriceDeclaration) +
                 "ALTER TABLE models DROP COLUMN long_context_output_price_micros_per_million_tokens;"
                 "ALTER TABLE models DROP COLUMN long_context_cache_read_price_micros_per_million_tokens;"
-                "PRAGMA user_version = 58;").empty(),
+                "PRAGMA user_version = 58;").c_str()).empty(),
         "Could not partially rewind the fixture");
     {
         const auto partial = SqliteDatabase::open(workspace.databasePath);
         require(partial.success(), "A partially migrated database did not complete the v59 migration");
     }
+    require(everyModelIsUnspecified(workspace.databasePath, 2).empty(),
+        "The reopen of the partial rewind must give both models the Unspecified declaration back");
     {
         const Model tiered = readModel(tieredId);
         require(tiered.longContextPricing.thresholdInputTokens == 272'000
@@ -3751,7 +3783,8 @@ void testV64ToV65CacheDurationMigrationAndRoundTrip()
         require(executions.insertExecution(execution).success(), "Could not seed duration execution");
     }
 
-    const char* rewind = R"sql(
+    // The one-hour rate columns of `models` are dropped below, so the later price_declaration column goes first (see kDropLaterModelPriceDeclaration).
+    const std::string rewind = std::string(kDropLaterModelPriceDeclaration) + R"sql(
 DROP TRIGGER runs_cache_duration_validate_insert;
 DROP TRIGGER runs_cache_duration_validate_update;
 DROP TRIGGER model_executions_cache_duration_validate_insert;
@@ -3768,7 +3801,9 @@ ALTER TABLE models DROP COLUMN cache_write_one_hour_price_micros_per_million_tok
 ALTER TABLE models DROP COLUMN long_context_cache_write_one_hour_price_micros_per_million_tokens;
 PRAGMA user_version = 64;
 )sql";
-    require(rawSql(workspace.databasePath, rewind).empty(), "Could not build a real v64 fixture");
+    require(rawSql(workspace.databasePath, rewind.c_str()).empty(), "Could not build a real v64 fixture");
+    require(!rawSql(workspace.databasePath, "SELECT price_declaration FROM models;").empty(),
+        "The reconstruction must really have removed the later price_declaration column");
 
     {
         const auto migrated = SqliteDatabase::open(workspace.databasePath);
@@ -3810,6 +3845,8 @@ PRAGMA user_version = 64;
         require(executions.updateExecution(updatedExecution).success(),
             "Could not store model-execution duration usage");
     }
+    require(everyModelIsUnspecified(workspace.databasePath, 1).empty(),
+        "The reopen of the v64 reconstruction must give the model the Unspecified declaration back");
 
     require(!rawSql(workspace.databasePath,
                  "UPDATE runs SET cache_creation_one_hour_input_tokens=39 "

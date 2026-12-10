@@ -211,6 +211,8 @@ std::string providerBudgetUsageJson(const ProviderExecutionBudgetUsage& value)
     // Written only once the Backend actually raised the turn limit, so a Run
     // that never needed it keeps its exact historical shape.
     if (value.grantedMaxTurns > 0) document["grantedMaxTurns"] = value.grantedMaxTurns;
+    // L4-h B1: written only when a gap was actually recorded, so every Run without one keeps its exact historical shape.
+    if (value.unrecordedUsageTurns > 0) document["unrecordedUsageTurns"] = value.unrecordedUsageTurns;
     return document.dump();
 }
 
@@ -225,6 +227,13 @@ common::Result<void> validateProviderBudgetUsageForPersistence(
             cacheCreationDurationUsageProblemMessage(durationProblem)));
     }
     if (value.cacheCreationInputTokens > value.inputTokens) {
+        return common::Result<void>::failure(error(
+            "persistence.invalid_data", "Run contains invalid provider budget usage"));
+    }
+    // L4-h B1: a recorded gap says the totals understate the spend, so it can never be saved together with "authoritative", and the
+    // durable maximum is INT64_MAX (the model_executions column); never narrowed, never written as a smaller number.
+    if (value.unrecordedUsageTurns > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+        || (value.unrecordedUsageTurns > 0 && value.usageAuthoritative)) {
         return common::Result<void>::failure(error(
             "persistence.invalid_data", "Run contains invalid provider budget usage"));
     }
@@ -247,10 +256,10 @@ common::Result<ProviderExecutionBudgetUsage> parseProviderBudgetUsage(
         // already existed without them; accept any of the three shapes (0,
         // 1 or 2 of these present) rather than rejecting an older Run's
         // persisted usage as corrupt.
-        static const std::array<const char*, 6> optionalFields {
+        static const std::array<const char*, 7> optionalFields {
             "cacheReadInputTokens", "cacheCreationInputTokens", "grantedMaxTurns",
             "cacheCreationDurationPartitionKnown", "cacheCreationFiveMinuteInputTokens",
-            "cacheCreationOneHourInputTokens"};
+            "cacheCreationOneHourInputTokens", "unrecordedUsageTurns"};
         for (const auto* field : requiredFields) {
             if (!document.contains(field)) throw std::runtime_error("missing field");
         }
@@ -288,6 +297,18 @@ common::Result<ProviderExecutionBudgetUsage> parseProviderBudgetUsage(
             ? document.at("cacheCreationFiveMinuteInputTokens").get<std::uint64_t>() : 0;
         value.cacheCreationDuration.oneHourTokens = hasOneHour
             ? document.at("cacheCreationOneHourInputTokens").get<std::uint64_t>() : 0;
+        // L4-h B1: strictly an unsigned integer in 0..INT64_MAX - never a bool, a float, an exponent form, a negative or an overflowing value
+        // (the generic get<uint64_t>() above would quietly convert some of those) - and never together with authoritative usage.
+        if (document.contains("unrecordedUsageTurns")) {
+            const auto& gap = document.at("unrecordedUsageTurns");
+            if (!gap.is_number_unsigned()) throw std::runtime_error("unrecorded usage turns type");
+            const auto count = gap.get<std::uint64_t>();
+            if (count > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                throw std::runtime_error("unrecorded usage turns range");
+            }
+            value.unrecordedUsageTurns = count;
+        }
+        if (value.unrecordedUsageTurns > 0 && value.usageAuthoritative) throw std::runtime_error("gap with authoritative usage");
         if (value.turnsCompleted > value.turnsStarted) throw std::runtime_error("turn count");
         if (checkCacheCreationDurationUsage(
                 value.cacheCreationInputTokens, value.cacheCreationDuration)

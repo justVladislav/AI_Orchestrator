@@ -462,11 +462,15 @@ common::Result<ModelExecution> finishWorkerModelExecution(
     finish.cacheCreationInputTokens = outcome.usage.cacheCreationInputTokens;
     finish.cacheReadInputTokens = outcome.usage.cacheReadInputTokens;
     finish.cacheCreationDuration = outcome.usage.cacheCreationDuration;
+    // L4-h B1: the agent loop's own gap counter (turns that may have been paid for without usable usage) is carried to the durable row.
+    finish.unrecordedUsageTurns = outcome.unrecordedUsageTurns;
     if (const Model* priced = verifiedPricingModel(pricingModel, expectedModelId)) {
         // outcome.usage was accumulated by the turn loop with THIS model's threshold.
         const auto cost = computeAggregatedExecutionCostMicros(*priced, outcome.usage);
         finish.costMicros = cost.costMicros;
         finish.costPriceKnown = cost.priceKnown;
+        // L2-1: recorded from the SAME Model copy that priced this usage, never re-read from the catalog at finish.
+        finish.priceDeclaration = provenPriceDeclaration(*priced);
     } else if (outcome.usage.inputTokens > 0 || outcome.usage.outputTokens > 0) {
         // Usage without a Backend-owned catalog price is unknown, never a
         // known zero-cost call.
@@ -992,6 +996,9 @@ ExecutionManifestExecutor::TaskAttemptResult ExecutionManifestExecutor::runOneTa
     if (const Model* priced = verifiedPricingModel(route.pricingModel, route.modelId)) {
         loopRequest.longContextThresholdInputTokens =
             priced->longContextPricing.thresholdInputTokens;
+        // D3-1: the context window the owner declared for that same copy (0 = not declared): the request-size advisory compares with it,
+        // informational only. No other lookup and no default: a missing or unverified model leaves 0.
+        loopRequest.configuredContextWindowTokens = priced->contextWindowTokens;
     }
     // Worker capacity fairness (policy worker_capacity_reservation_v3): every provider turn
     // of this task is charged to a reservation of its own first, and the last turn the task

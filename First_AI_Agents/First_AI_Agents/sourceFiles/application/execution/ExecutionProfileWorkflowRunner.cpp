@@ -766,6 +766,8 @@ WorkflowResult ExecutionProfileWorkflowRunner::run(
         // copy this attempt looked up above, whose prices later price result.usage.
         loopRequest.longContextThresholdInputTokens =
             model.value()->longContextPricing.thresholdInputTokens;
+        // D3-1: the context window declared for that same Model copy (0 = not declared), for the informational request-size advisory only.
+        loopRequest.configuredContextWindowTokens = model.value()->contextWindowTokens;
 
         const auto result = workspaceTurnLoop_->run(
             std::move(loopRequest), stopToken, &eventSink, &stage.id);
@@ -836,6 +838,8 @@ WorkflowResult ExecutionProfileWorkflowRunner::run(
             finish.cacheCreationInputTokens = outcome.usage.cacheCreationInputTokens;
             finish.cacheReadInputTokens = outcome.usage.cacheReadInputTokens;
             finish.cacheCreationDuration = outcome.usage.cacheCreationDuration;
+            // L4-h B1: the agent loop's own gap counter (turns that may have been paid for without usable usage) is carried to the durable row.
+            finish.unrecordedUsageTurns = result.unrecordedUsageTurns;
             // MW-P2: see CostCalculation.hpp - bills any cache-write/
             // cache-read tokens (accumulated into outcome.usage by
             // AgentToolTurnLoopRunner alongside its conservative inputTokens
@@ -845,13 +849,25 @@ WorkflowResult ExecutionProfileWorkflowRunner::run(
                     computeAggregatedExecutionCostMicros(*model.value(), outcome.usage);
                 finish.costMicros = costBreakdown.costMicros;
                 finish.costPriceKnown = costBreakdown.priceKnown;
+                // L2-1: recorded from the SAME Model copy that priced this usage, never re-read from the catalog at finish.
+                finish.priceDeclaration = provenPriceDeclaration(*model.value());
             }
             finish.latencyMs = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - attemptStartedAt).count());
             finish.errorCode = outcome.errorCode;
             finish.errorMessage = outcome.errorMessage;
-            static_cast<void>(modelExecutionService_->finishExecution(*executionId, finish));
+            // L4-h B1: the durable accounting of THIS agent site is no longer silently dropped. A refusal of the store is a visible, closed
+            // failure of the task (the usage and the gap counted by the loop stay in outcome.usage); the other, non-agent finish sites of
+            // this runner keep their behaviour.
+            const auto finished = modelExecutionService_->finishExecution(*executionId, finish);
+            if (!finished.success()) {
+                const std::string original = outcome.errorCode;
+                outcome.success = false;
+                outcome.errorCode = "model_execution.persistence_failed";
+                outcome.errorMessage = "Worker accounting could not be finalized: [" + finished.error()->code + "] " + finished.error()->message
+                    + (original.empty() ? std::string() : " (task result: " + original + ")");
+            }
         }
         return outcome;
     };
@@ -1025,6 +1041,8 @@ WorkflowResult ExecutionProfileWorkflowRunner::run(
                         computeSingleResponseCostMicros(*model.value(), usage);
                     finish.costMicros = costBreakdown.costMicros;
                     finish.costPriceKnown = costBreakdown.priceKnown;
+                    // L2-1: recorded from the SAME Model copy that priced this usage, never re-read from the catalog at finish.
+                    finish.priceDeclaration = provenPriceDeclaration(*model.value());
                 }
                 finish.latencyMs = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(

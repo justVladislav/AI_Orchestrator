@@ -1,6 +1,7 @@
 #include "../SqliteConnection.hpp"
 #include "../SqlitePrimitives.hpp"
 
+#include "ai/application/catalog/AgentToolAdmission.hpp"
 #include "ai/application/catalog/ProviderCatalogTypes.hpp"
 
 #include <sqlite3.h>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,7 +42,54 @@ constexpr const char* modelColumns =
     "long_context_cache_write_price_micros_per_million_tokens, "
     "long_context_cache_read_price_micros_per_million_tokens, "
     "cache_write_one_hour_price_micros_per_million_tokens, "
-    "long_context_cache_write_one_hour_price_micros_per_million_tokens";
+    "long_context_cache_write_one_hour_price_micros_per_million_tokens, agent_tool_admission, price_declaration";
+
+constexpr int kAdmissionColumn = 21;
+constexpr int kPriceDeclarationColumn = 22;
+
+// L2-1: the price declaration is read strictly: a TEXT value that is one of the two closed spellings, byte for byte. A value of another
+// type, another spelling, a cut or padded one (compared by BYTES, never through the NUL-terminated columnText) fails the read instead of
+// being treated as "unspecified" - and "explicit_free" is never inferred from anything.
+common::Result<application::ModelPriceDeclaration> readPriceDeclarationColumn(sqlite3_stmt* statement, int column)
+{
+    if (sqlite3_column_type(statement, column) != SQLITE_TEXT) {
+        return common::Result<application::ModelPriceDeclaration>::failure(error(
+            "persistence.invalid_data", "Model row has a non-text price declaration"));
+    }
+    const unsigned char* text = sqlite3_column_text(statement, column);
+    const int bytes = sqlite3_column_bytes(statement, column);
+    if (bytes < 0 || (bytes > 0 && text == nullptr)) {
+        return common::Result<application::ModelPriceDeclaration>::failure(error(
+            "persistence.read_failed", "Could not read the price declaration of a model"));
+    }
+    const std::string_view token(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
+    const auto parsed = application::parseModelPriceDeclarationToken(token);
+    if (!parsed.has_value()) {
+        return common::Result<application::ModelPriceDeclaration>::failure(error(
+            "persistence.invalid_data", "Model row has an unknown price declaration"));
+    }
+    return common::Result<application::ModelPriceDeclaration>::ok(*parsed);
+}
+
+// The agent-tool admission is the ONE protected string of a model, so it is read byte-preserving: sqlite3_column_text followed by
+// sqlite3_column_bytes (that order), never through the NUL-terminated columnText(), which would cut a stored value at an embedded NUL
+// and could turn a malformed value into a different, valid-looking prefix. A column that is not TEXT (NOT NULL and the storage CHECK
+// make that impossible in a schema this code created) fails the read instead of being treated as "empty".
+common::Result<std::string> readAdmissionColumn(sqlite3_stmt* statement, int column)
+{
+    if (sqlite3_column_type(statement, column) != SQLITE_TEXT) {
+        return common::Result<std::string>::failure(error(
+            "persistence.invalid_data", "Model row has a non-text agent admission value"));
+    }
+    const unsigned char* text = sqlite3_column_text(statement, column);
+    const int bytes = sqlite3_column_bytes(statement, column);
+    if (bytes < 0 || (bytes > 0 && text == nullptr)) {
+        return common::Result<std::string>::failure(error(
+            "persistence.read_failed", "Could not read the agent admission value of a model"));
+    }
+    return common::Result<std::string>::ok(
+        bytes == 0 ? std::string {} : std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes)));
+}
 
 common::Result<Model> readModel(sqlite3_stmt* statement)
 {
@@ -94,6 +143,17 @@ common::Result<Model> readModel(sqlite3_stmt* statement)
         static_cast<std::uint64_t>(cacheWriteOneHourPrice);
     model.longContextPricing.cacheWriteOneHourPriceMicrosPerMillionTokens =
         static_cast<std::uint64_t>(longCacheWriteOneHourPrice);
+    auto admission = readAdmissionColumn(statement, kAdmissionColumn);
+    if (!admission.success()) return common::Result<Model>::failure(*admission.error());
+    model.agentToolAdmission = std::move(admission.value());
+    auto declaration = readPriceDeclarationColumn(statement, kPriceDeclarationColumn);
+    if (!declaration.success()) return common::Result<Model>::failure(*declaration.error());
+    model.priceDeclaration = declaration.value();
+    if (application::checkModelPriceDeclaration(model) != application::ModelPriceDeclarationProblem::None) {
+        // Declared free yet holding a rate: the declaration cannot be trusted, so the row is never handed to a cost step.
+        return common::Result<Model>::failure(error(
+            "persistence.invalid_data", "Model row is declared free but has a non-zero rate"));
+    }
     // A row that is self-consistent SQL but logically forbidden (long prices without a threshold -
     // which would read as FLAT pricing and understate a cost - or a threshold the window cannot
     // reach) is never trusted: the read fails closed instead of handing the cost step a wrong tier.
@@ -144,6 +204,54 @@ common::Result<void> bindModel(sqlite3* handle, sqlite3_stmt* statement, const M
     return common::Result<void>::ok();
 }
 
+// The two protected values a model row keeps outside the ordinary UPDATE - the agent admission and (L2-1) the price declaration.
+struct StoredProtectedValues {
+    std::string admission;
+    application::ModelPriceDeclaration priceDeclaration {application::ModelPriceDeclaration::Unspecified};
+};
+
+// The stored protected values of one model, read on the SAME connection and under the mutex the caller already holds (the public
+// findById() would deadlock on that non-recursive mutex). nullopt = no such model.
+common::Result<std::optional<StoredProtectedValues>> readStoredProtectedValues(sqlite3* handle, const std::string& modelId)
+{
+    using Out = common::Result<std::optional<StoredProtectedValues>>;
+    Statement statement;
+    const auto prepared = prepare(handle, "SELECT agent_tool_admission, price_declaration FROM models WHERE id=?;", statement);
+    if (!prepared.success()) return Out::failure(*prepared.error());
+    const auto bound = bindText(handle, statement.get(), 1, modelId);
+    if (!bound.success()) return Out::failure(*bound.error());
+    const int step = sqlite3_step(statement.get());
+    if (step == SQLITE_DONE) return Out::ok(std::nullopt);
+    if (step != SQLITE_ROW) {
+        return Out::failure(databaseError(handle, "persistence.read_failed", "Could not read the protected values of a model"));
+    }
+    auto admission = readAdmissionColumn(statement.get(), 0);
+    if (!admission.success()) return Out::failure(*admission.error());
+    auto declaration = readPriceDeclarationColumn(statement.get(), 1);
+    if (!declaration.success()) return Out::failure(*declaration.error());
+    StoredProtectedValues stored;
+    stored.admission = std::move(admission.value());
+    stored.priceDeclaration = declaration.value();
+    return Out::ok(std::move(stored));
+}
+
+bool modelExists(sqlite3* handle, const std::string& modelId, common::Error& failure)
+{
+    Statement statement;
+    const auto prepared = prepare(handle, "SELECT 1 FROM models WHERE id=?;", statement);
+    if (!prepared.success()) { failure = *prepared.error(); return false; }
+    const auto bound = bindText(handle, statement.get(), 1, modelId);
+    if (!bound.success()) { failure = *bound.error(); return false; }
+    const int step = sqlite3_step(statement.get());
+    if (step == SQLITE_ROW) return true;
+    if (step != SQLITE_DONE) {
+        failure = databaseError(handle, "persistence.read_failed", "Could not read model");
+        return false;
+    }
+    failure = error("model.not_found", "Model not found");
+    return false;
+}
+
 } // namespace
 
 SqliteModelRepository::SqliteModelRepository(std::shared_ptr<SqliteDatabase> database)
@@ -185,6 +293,11 @@ common::Result<Model> SqliteModelRepository::insert(Model model)
         return common::Result<Model>::failure(
             databaseError(handle, "persistence.write_failed", "Could not insert model"));
     }
+    // The INSERT above does not name the admission column, so the new row holds the default '' whatever the input carried; the
+    // returned Model says what is stored.
+    model.agentToolAdmission.clear();
+    // L2-1: the same for the price declaration - the INSERT does not name the column, so the new row holds the default 'unspecified'.
+    model.priceDeclaration = application::ModelPriceDeclaration::Unspecified;
     return common::Result<Model>::ok(std::move(model));
 }
 
@@ -241,10 +354,22 @@ common::Result<Model> SqliteModelRepository::update(Model model)
         if (!binding.success()) return common::Result<Model>::failure(*binding.error());
     }
     if (sqlite3_step(statement.get()) != SQLITE_DONE) {
-        if (sqlite3_extended_errcode(handle) == SQLITE_CONSTRAINT_UNIQUE) {
+        const int extended = sqlite3_extended_errcode(handle);
+        if (extended == SQLITE_CONSTRAINT_UNIQUE) {
             return common::Result<Model>::failure(error(
                 "model.duplicate_api_model_id",
                 "A model with this apiModelId already exists for this provider"));
+        }
+        if (extended == SQLITE_CONSTRAINT_CHECK) {
+            // L2-1: the only CHECK this UPDATE can trip that is not a plain storage bug is the free-declaration guard (a rate written into a
+            // row that is declared free). Told apart from the others by the STORED declaration and the rates of the rejected copy.
+            Model probe = model;
+            const auto stored = readStoredProtectedValues(handle, model.id);
+            if (stored.success() && stored.value().has_value()) probe.priceDeclaration = stored.value()->priceDeclaration;
+            if (application::checkModelPriceDeclaration(probe) != application::ModelPriceDeclarationProblem::None) {
+                return common::Result<Model>::failure(error(application::kModelPriceConflictCode,
+                    application::modelPriceDeclarationProblemMessage(application::ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
+            }
         }
         return common::Result<Model>::failure(
             databaseError(handle, "persistence.write_failed", "Could not update model"));
@@ -258,6 +383,18 @@ common::Result<Model> SqliteModelRepository::update(Model model)
     // findById() here while holding database_->impl_->mutex: the repository
     // mutex is non-recursive and doing so would deadlock Qt adapter pricing
     // updates.
+    //
+    // agent_tool_admission is not part of this UPDATE either (only grant/revoke write it), so a stale copy can neither restore a
+    // revoked permission nor drop a granted one. The returned Model must not repeat the input's copy of it: it carries the value
+    // that is actually stored, read here on the same connection under the same mutex.
+    const auto stored = readStoredProtectedValues(handle, model.id);
+    if (!stored.success()) return common::Result<Model>::failure(*stored.error());
+    if (!stored.value().has_value()) {
+        return common::Result<Model>::failure(error("model.not_found", "Model not found"));
+    }
+    model.agentToolAdmission = stored.value()->admission;
+    // L2-1: the same for the price declaration - the returned Model says what is stored, not what the caller sent.
+    model.priceDeclaration = stored.value()->priceDeclaration;
     return common::Result<Model>::ok(std::move(model));
 }
 
@@ -371,6 +508,127 @@ common::Result<void> SqliteModelRepository::setDefaultModel(
     const auto committed = execute(handle, "COMMIT;", "persistence.commit_failed");
     if (!committed.success()) return rollbackWith(*committed.error());
     return common::Result<void>::ok();
+}
+
+common::Result<void> SqliteModelRepository::grantAgentToolAdmission(const application::AgentToolAdmissionGrant& grant)
+{
+    if (grant.modelId.empty() || grant.providerId.empty() || grant.expectedApiModelId.empty()
+        || grant.expectedProviderKind.empty()) {
+        return common::Result<void>::failure(
+            error("agent_admission.identity_invalid", "The agent admission identity is incomplete."));
+    }
+    if (!application::isWellFormedAgentToolAdmissionToken(grant.token)) {
+        return common::Result<void>::failure(
+            error("agent_admission.unrecognized", "The agent admission token is not a valid version 1 token."));
+    }
+
+    std::lock_guard lock(database_->impl_->mutex);
+    sqlite3* handle = database_->impl_->handle;
+    {
+        // ONE conditional statement is the compare-and-set: the model must still be this provider's with this apiModelId and the
+        // provider must still have this kind and these raw address bytes. Only the admission column is written - no timestamp,
+        // price, identity or default. A matched row counts even when the stored value is already the same token (idempotent).
+        Statement statement;
+        const auto prepared = prepare(handle,
+            "UPDATE models SET agent_tool_admission=?1 "
+            "WHERE id=?2 AND provider_id=?3 AND api_model_id=?4 "
+            "AND EXISTS(SELECT 1 FROM providers WHERE id=?3 AND kind=?5 AND base_url=?6);",
+            statement);
+        if (!prepared.success()) return common::Result<void>::failure(*prepared.error());
+        const common::Result<void> bindings[] = {
+            bindText(handle, statement.get(), 1, grant.token),
+            bindText(handle, statement.get(), 2, grant.modelId),
+            bindText(handle, statement.get(), 3, grant.providerId),
+            bindText(handle, statement.get(), 4, grant.expectedApiModelId),
+            bindText(handle, statement.get(), 5, grant.expectedProviderKind),
+            bindText(handle, statement.get(), 6, grant.expectedProviderBaseUrl)};
+        for (const auto& binding : bindings) {
+            if (!binding.success()) return common::Result<void>::failure(*binding.error());
+        }
+        if (sqlite3_step(statement.get()) != SQLITE_DONE) {
+            return common::Result<void>::failure(databaseError(
+                handle, "persistence.write_failed", "Could not store the agent admission of a model"));
+        }
+        if (sqlite3_changes(handle) > 0) return common::Result<void>::ok();
+    }
+    // Nothing matched: either there is no such model or one of the preconditions no longer holds. Nothing was written.
+    common::Error failure;
+    if (modelExists(handle, grant.modelId, failure)) {
+        return common::Result<void>::failure(error("agent_admission.conflict",
+            "The model or the provider changed while the permission was being saved."));
+    }
+    return common::Result<void>::failure(std::move(failure));
+}
+
+common::Result<void> SqliteModelRepository::revokeAgentToolAdmission(const application::ModelId& id)
+{
+    std::lock_guard lock(database_->impl_->mutex);
+    sqlite3* handle = database_->impl_->handle;
+    Statement statement;
+    const auto prepared = prepare(handle, "UPDATE models SET agent_tool_admission='' WHERE id=?;", statement);
+    if (!prepared.success()) return common::Result<void>::failure(*prepared.error());
+    const auto bound = bindText(handle, statement.get(), 1, id);
+    if (!bound.success()) return common::Result<void>::failure(*bound.error());
+    if (sqlite3_step(statement.get()) != SQLITE_DONE) {
+        return common::Result<void>::failure(databaseError(
+            handle, "persistence.write_failed", "Could not clear the agent admission of a model"));
+    }
+    if (sqlite3_changes(handle) == 0) {
+        return common::Result<void>::failure(error("model.not_found", "Model not found"));
+    }
+    return common::Result<void>::ok();
+}
+
+common::Result<void> SqliteModelRepository::setPriceDeclaration(
+    const application::ModelId& id, application::ModelPriceDeclaration declaration)
+{
+    // The enum is closed: an unknown value is refused before any statement is prepared. It must NOT fall into the "not free" branch below,
+    // which would silently clear a declared-free model.
+    if (!application::isKnownModelPriceDeclaration(declaration)) {
+        return common::Result<void>::failure(error(
+            application::kModelPriceDeclarationInvalidCode, application::modelPriceDeclarationInvalidMessage()));
+    }
+    std::lock_guard lock(database_->impl_->mutex);
+    sqlite3* handle = database_->impl_->handle;
+    {
+        // ONE statement is the whole write. For ExplicitFree it also states, in its WHERE, that all ten rates are zero RIGHT NOW (the same
+        // row, the same statement), so no rate can slip in between a check and the write; the column CHECK is the backstop. Only the
+        // declaration column is written - no timestamp, rate, identity, default or admission.
+        Statement statement;
+        const bool toFree = declaration == application::ModelPriceDeclaration::ExplicitFree;
+        const auto prepared = prepare(handle,
+            toFree
+                ? "UPDATE models SET price_declaration='explicit_free' WHERE id=?1 "
+                  "AND input_price_micros_per_million_tokens=0 AND output_price_micros_per_million_tokens=0 "
+                  "AND cache_write_price_micros_per_million_tokens=0 AND cache_read_price_micros_per_million_tokens=0 "
+                  "AND cache_write_one_hour_price_micros_per_million_tokens=0 "
+                  "AND long_context_input_price_micros_per_million_tokens=0 "
+                  "AND long_context_output_price_micros_per_million_tokens=0 "
+                  "AND long_context_cache_write_price_micros_per_million_tokens=0 "
+                  "AND long_context_cache_read_price_micros_per_million_tokens=0 "
+                  "AND long_context_cache_write_one_hour_price_micros_per_million_tokens=0;"
+                : "UPDATE models SET price_declaration='unspecified' WHERE id=?1;",
+            statement);
+        if (!prepared.success()) return common::Result<void>::failure(*prepared.error());
+        const auto bound = bindText(handle, statement.get(), 1, id);
+        if (!bound.success()) return common::Result<void>::failure(*bound.error());
+        if (sqlite3_step(statement.get()) != SQLITE_DONE) {
+            if (sqlite3_extended_errcode(handle) == SQLITE_CONSTRAINT_CHECK) {
+                return common::Result<void>::failure(error(application::kModelPriceConflictCode,
+                    application::modelPriceDeclarationProblemMessage(application::ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
+            }
+            return common::Result<void>::failure(databaseError(
+                handle, "persistence.write_failed", "Could not store the price declaration of a model"));
+        }
+        if (sqlite3_changes(handle) > 0) return common::Result<void>::ok();
+    }
+    // Nothing matched: no such model, or (for ExplicitFree) a rate is non-zero. Nothing was written.
+    common::Error failure;
+    if (modelExists(handle, id, failure)) {
+        return common::Result<void>::failure(error(application::kModelPriceConflictCode,
+            application::modelPriceDeclarationProblemMessage(application::ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
+    }
+    return common::Result<void>::failure(std::move(failure));
 }
 
 common::Result<void> SqliteModelRepository::remove(const application::ModelId& id)

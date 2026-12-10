@@ -54,6 +54,13 @@ struct QuoteFigures {
 // an upper bound of the added input. Zero with priceKnown=false means "no price configured", not "free".
 QuoteFigures quoteFiguresFor(const Model& model, std::uint64_t estimatedInputTokens)
 {
+    if (model.priceDeclaration == ModelPriceDeclaration::ExplicitFree) {
+        // L2-1: a declared-free model quotes exactly 0 and knows it; a declaration that contradicts the rates is not honoured
+        // (unknown). No token is reconstructed here: the estimate stays the caller's.
+        QuoteFigures declared;
+        declared.priceKnown = checkModelPriceDeclaration(model) == ModelPriceDeclarationProblem::None;
+        return declared;
+    }
     const std::uint64_t plainRate = model.inputPriceMicrosPerMillionTokens;
     const std::uint64_t longRate = model.longContextPricing.inputPriceMicrosPerMillionTokens;
     QuoteFigures figures;
@@ -587,6 +594,7 @@ common::Result<ChatMessage> ChatService::generate(const ChatMessageId& assistant
         finish.cacheCreationDuration = executionUsage.cacheCreationDuration;
         finish.costMicros = assistant.costMicros;
         finish.costPriceKnown = executionCostPriceKnown;
+        finish.priceDeclaration = provenPriceDeclaration(model);   // the SAME copy that priced the answer, never the live catalog
         finish.latencyMs = assistant.latencyMs;
         finish.errorCode = std::move(executionErrorCode);
         finish.errorMessage = std::move(executionErrorMessage);

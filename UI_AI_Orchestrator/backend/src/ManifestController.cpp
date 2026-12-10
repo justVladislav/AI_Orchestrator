@@ -34,6 +34,12 @@ QVariantMap usageToVariant(const ai::application::ManifestUsageTotals& usage)
         {QStringLiteral("outputTokens"), number(usage.outputTokens)},
         {QStringLiteral("costMicros"), number(usage.costMicros)},
         {QStringLiteral("unknownPriceExecutions"), number(usage.unknownPriceExecutions)},
+        // L4-h B2: a usage GAP (turns whose usage was never recorded) next to, and independent of, an unknown price. usageIncomplete is the
+        // Backend's decision, so QML never derives it from the numbers.
+        {QStringLiteral("unrecordedUsageExecutions"), number(usage.unrecordedUsageExecutions)},
+        {QStringLiteral("unrecordedUsageTurns"), number(usage.unrecordedUsageTurns)},
+        {QStringLiteral("incompleteCostExecutions"), number(usage.incompleteCostExecutions)},
+        {QStringLiteral("usageIncomplete"), usage.usageIncomplete()},
         {QStringLiteral("priceState"), QString::fromLatin1(toString(usage.priceState()))},
         {QStringLiteral("costText"), usageCostText(usage)},
         {QStringLiteral("saturated"), usage.saturated}};

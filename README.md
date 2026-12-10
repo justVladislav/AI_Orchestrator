@@ -2,15 +2,16 @@
 
 A C++20 and Qt Quick desktop application for AI-assisted software work: plan a task, coordinate model workers, inspect proposed changes, verify the combined result, and explicitly approve what reaches your project.
 
-Version 1.0 is primarily validated for **C++ and Qt/QML projects on Windows using MSVC x64 and CMake presets**. Other language and build ecosystems are not release-validated.
+The validated project-verification path is **C++ and Qt/QML projects on Windows using MSVC x64 and CMake presets**. Other language and build ecosystems are not release-validated.
 
 Your workspace stays under your control. A model response is a proposal, not permission to modify files.
 
-Version **1.0.2** adds explicit output-folder approvals and recorded workspace boundaries, improves Run diagnostics, preserves incomplete cost estimates, includes stored memory compactions in project costs, and records unfinished compaction protocols for inspection after a process crash. It upgrades the database to schema **75**. See the [changelog](CHANGELOG.md) and [1.0.2 upgrade and testing guide](docs/releases/1.0.2.md).
+Version **1.1.0 is in preparation**. It adds same-computer OpenAI-compatible chat and agent sessions, explicit model-tool admission and free-price declarations, local request limits, and provider/model setup guidance. Its database schema is **79**. See the [changelog](CHANGELOG.md) and [1.1.0 upgrade and validation guide](docs/releases/1.1.0.md) for the tested scope, remaining release checks and update requirements. The [1.0.2 guide](docs/releases/1.0.2.md) remains the historical record of that release.
 
 ## Features
 
-- **Multi-model workflows:** OpenAI and Anthropic adapters, execution profiles, task planning and bounded worker scheduling. A deterministic Mock path supports development and tests.
+- **Multi-model workflows:** OpenAI and Anthropic adapters, same-computer OpenAI-compatible/local Chat Completions adapters, execution profiles, task planning and bounded worker scheduling. Local agent sessions require per-model tool admission. A deterministic Mock path supports development and tests.
+- **Local provider controls:** connection/model-list checks, declared context and output limits, explicit Free pricing, configurable local request concurrency, and request-size advice. A successful connection check does not certify a model's capabilities.
 - **Next-run drafts:** turn a goal and an existing Run's outcome into a model-proposed plan, review it, then confirm creation of saved drafts. You choose the execution configuration and launch each Run explicitly.
 - **Reviewable changes:** file-level proposals, diffs, recorded verification findings, approval/rejection and explicit Apply.
 - **Project readiness:** selected CMake preset checks, automatic child-process MSVC/Windows SDK environment setup, and persisted readiness that is reused while configuration inputs remain unchanged.
@@ -21,7 +22,7 @@ Version **1.0.2** adds explicit output-folder approvals and recorded workspace b
 
 ## Download and launch
 
-Get a Windows portable binary ZIP from [Releases](https://github.com/justVladislav/AI_Orchestrator/releases).
+Get a published Windows portable binary ZIP from [Releases](https://github.com/justVladislav/AI_Orchestrator/releases). Source version 1.1.0 does not mean a 1.1.0 package has been published; use the version and verification report attached to an actual release.
 Check the release label: a release candidate is marked as a pre-release. GitHub's automatic **Source code** archives are not executable packages.
 
 1. Download `AIOrchestrator-<version>-win-x64.zip` and its `.sha256` file.
@@ -44,6 +45,8 @@ Mock uses deterministic simulated responses, not a real AI model, and makes no b
 
 ## First real-provider workflow
 
+For a same-computer server, start with [Local models](#local-models-ollama); the API-credential steps below describe cloud providers.
+
 1. In **Providers and Models**, add a provider, save its API credential, add a model and enable the provider/model you intend to use.
 2. Create a project pointing to an existing working folder. Prefer a version-controlled project with a clean, understood baseline.
 3. Choose an execution profile and model configuration. Enable real-provider execution only when you intend to make billable API calls.
@@ -53,6 +56,25 @@ Mock uses deterministic simulated responses, not a real AI model, and makes no b
 Real-provider calls use your own account and may incur charges. Configured prices and displayed estimates are not a substitute for your provider's billing records.
 
 A successful build or lint check is not proof that every requested behaviour is correct. Review the diff and exercise the changed feature.
+
+### Local models (Ollama)
+
+1. Install Ollama using its [Windows instructions](https://docs.ollama.com/windows), choose/download a local model suitable for your machine, and start Ollama yourself. AI Orchestrator does not install or start the server or download models. The Ollama Windows app normally serves its API at `http://localhost:11434`; its [OpenAI-compatible endpoint](https://docs.ollama.com/api/openai-compatibility) uses `/v1`.
+2. In **Providers and models**, add a **Local runtime** provider. Use the Ollama address preset, `http://localhost:11434/v1`. A local Ollama server does not need an API key in this application. The **OpenAI-compatible** provider kind can be used for other same-computer Chat Completions servers; their support is not implied by the Ollama checks.
+3. Use **Check connection** and inspect the returned models. This checks access to the model list; it does not prove that chat, tool calls, a configured context/output size or a price will work. A discovered model is not imported automatically: use **Add model** and enter its exact ID as reported by your server.
+4. Enter **Context window** and **Max output** for that model. These are configured values, not measured capabilities. Max output entered in Add is saved. Configure the server's actual context separately; see Ollama's [local context configuration](https://docs.ollama.com/api/openai-compatibility#setting-the-local-context-size). The application does not change it for you.
+5. Try a short Chat message with the selected provider/model. Chat does not require agent-tool admission. A successful answer establishes that chat worked for that configuration; it does not certify agent tools.
+6. For a Run, reopen the saved model in **Edit model** and use **Allow agent tools for this model**. This is application-side admission with argument validation, not a server capability test. After changing the model ID, review admission again. Check the lead/worker models and their settings before queueing real execution.
+
+**Price not set** means unknown, not free. Enter valid rates in Model pricing, or explicitly declare **Free** for a zero-priced model. Existing positive rates stay entered after upgrading. Follow-up planning needs known pricing; it does not treat unknown prices as zero. A **Local request limit** can bound simultaneous generation requests for a local server address/port. Its default is no additional limit; existing Run and transport bounds still apply.
+
+Both Local runtime and OpenAI-compatible addresses are restricted to loopback (`localhost`, `127.0.0.1`, `[::1]`). This describes where the application connects, not the server's own network behaviour. Ollama can also route to cloud models through a local server; select a genuinely local model for local inference. See the [Ollama compatibility documentation](https://docs.ollama.com/api/openai-compatibility#models). LAN/remote servers and Ollama cloud routes are outside the local validation described here.
+
+### Create Drafts from Chat
+
+Use a conversation linked to an Active project and request exactly one `next-run-plan.v1` plan block. A valid response can offer **Create Run drafts…**. Review the proposed task and confirm draft creation; this saves drafts without creating or queueing a Run.
+
+Open the draft in **New Run** and check its Task, project folder/workspace, lead/worker models, budgets and Parallelism before **Queue real run**. Draft defaults are not evidence that these values suit your model. Each proposal is reviewed and applied separately; there is no group Apply. Review each diff, approve it and inspect the workspace result before proceeding to another proposal. Rejecting a member of a verified Manifest set can block Apply of the remaining members.
 
 ### Plan the next Runs
 
@@ -65,7 +87,7 @@ The model generates a plan; drafts are saved only after your confirmation. Plann
 
 ### Preparing a project for verification
 
-Version 1.0 supports **MSVC x64 projects using CMake presets**. Install the project's compiler, Windows SDK, Qt kit if applicable, and other dependencies.
+Project verification supports **MSVC x64 projects using CMake presets**. Install the project's compiler, Windows SDK, Qt kit if applicable, and other dependencies.
 
 The target project does not need to use Qt; install a Qt kit only if that project depends on it. The verified build path is Windows with MSVC x64, CMake presets and the **Ninja** generator. The application uses your presets without rewriting them or selecting a generator for you. A resolved preset or configured build cache naming another generator, such as Visual Studio or Ninja Multi-Config, is refused with `project_setup.generator_unsupported`. If the preset does not specify a generator, CMake makes the selection; the application accepts the result only when its build cache confirms Ninja. A missing or unreadable generator entry gives `project_setup.generator_unconfirmed`. Other build systems, generators and platforms are outside this verified path.
 
@@ -102,7 +124,7 @@ On Windows, application data normally lives at:
 
 The actual location is resolved through Qt's Windows profile APIs, not by overriding the `APPDATA` environment variable. API credentials are stored in **Windows Credential Manager** for the current Windows account.
 
-Runs send selected prompts and project context to the chosen external provider. Logs, proposals and artifacts may contain project content; inspect and redact them before sharing.
+Chats and Runs send selected prompts and context to the selected provider endpoint, including a same-computer server when configured. The endpoint's runtime/model determines any onward network access. Logs, proposals and artifacts may contain project content; inspect and redact them before sharing.
 
 This version has no built-in telemetry or automatic update checker. Application-owned API requests are made through the provider adapters. This is not a network-isolation guarantee: build tools and project dependencies can make their own connections.
 
@@ -113,9 +135,9 @@ To update:
 3. Extract the new version into a **new folder**, not over the old version.
 4. Start it and keep the backup until you have checked your projects and history.
 
-Database migrations run on startup. Version **1.0.2 uses schema 75**; the published 1.0.0 and 1.0.1 packages use schema 70. An intermediate source build may have a different starting version. An upgraded database is not automatically compatible with an older executable.
+Database migrations run on startup. Version **1.1.0 uses schema 79**; published 1.0.2 used schema 75, and published 1.0.0/1.0.1 used schema 70. Intermediate source builds may have a different starting schema, even when their version label still says 1.0.2. The published 1.0.2 executable refuses schema 79; to downgrade, restore its matching backup and executable.
 
-Before upgrading an existing database, the application takes a verified SQLite online backup, including committed content still held in the write-ahead log, into a `backups` folder next to the database. A schema-70 database receives a name like `orchestrator.sqlite.pre-migration-v70-to-v75.<UTC time>.sqlite`. If the backup cannot be made, the migration does not run. Backups are never deleted or rotated automatically, and a crash during a copy can leave an unfinished `.attempt` folder behind; remove such files yourself only when you are sure you no longer need them. A backup is a copy to restore deliberately, not an automatic rollback. Keep making your own backup of the whole application-data folder before updating.
+Before upgrading an existing database, the application takes a verified SQLite online backup, including committed content still held in the write-ahead log, into a `backups` folder next to the database. A schema-75 database receives a name like `orchestrator.sqlite.pre-migration-v75-to-v79.<UTC time>.sqlite`. If the backup cannot be made, the migration does not run. Backups are never deleted or rotated automatically, and a crash during a copy can leave an unfinished `.attempt` folder behind; remove such files yourself only when you are sure you no longer need them. A backup is a copy to restore deliberately, not an automatic rollback. Keep making your own backup of the whole application-data folder before updating.
 
 ### Reading costs and unfinished compactions
 
@@ -123,7 +145,7 @@ The Overview **Project cost estimate** combines recorded model executions and st
 
 These are recorded estimates, not your provider's invoice. Stored compaction amounts are not recalculated using today's catalog. The Sol seed update preserves custom prices and does not rewrite historical amounts. Reading the monetary records and coverage is best-effort; it is not one atomic database snapshot.
 
-Unfinished compaction protocols are shown separately from money. A stored open or unresolved intent does not prove that a provider received a request, that it is still running, or what it charged. Startup recovery for the owning file database inspects these records without sending another provider request or inventing a cost entry. A write with an unknown outcome remains explicitly unconfirmed. See the [release guide](docs/releases/1.0.2.md) for the update checklist and the limits of this recovery.
+Unfinished compaction protocols are shown separately from money. A stored open or unresolved intent does not prove that a provider received a request, that it is still running, or what it charged. Startup recovery for the owning file database inspects these records without sending another provider request or inventing a cost entry. A write with an unknown outcome remains explicitly unconfirmed. See the [1.1.0 guide](docs/releases/1.1.0.md) for the current update checklist and the historical [1.0.2 guide](docs/releases/1.0.2.md) for the limits of compaction recovery.
 
 ## Architecture
 
@@ -159,7 +181,7 @@ The role files under `First_AI_Agents/First_AI_Agents/prompts/` are functional p
 - Qt 6 with the MSVC x64 kit and Qt Quick/Quick Controls modules.
 - CMake, Ninja, Git and vcpkg.
 
-The local 1.0.2 preparation uses Qt **6.11.1**, MSVC **19.51** and CMake **4.3.1**. The Windows CI workflow uses Qt **6.10.3** and its hosted MSVC toolchain. The dependency baseline is pinned in [First_AI_Agents/vcpkg.json](First_AI_Agents/vcpkg.json). SQLite **3.44.0 or newer** is required; the release dependencies use 3.53.1.
+Packaging currently targets Qt **6.11.1**. The Windows CI workflow uses Qt **6.10.3** and its hosted MSVC toolchain. Exact compiler, CMake and runtime versions must be recorded in the distributed package's **BUILD-INFO**; a source version bump is not a new binary-build result. The dependency baseline is pinned in [First_AI_Agents/vcpkg.json](First_AI_Agents/vcpkg.json). SQLite **3.44.0 or newer** is required; the release dependencies use 3.53.1.
 
 Run the commands below in a **Visual Studio x64 developer terminal**. Automatic environment preparation inside the application is for project-verification child processes, not this source-build shell.
 
@@ -182,7 +204,7 @@ For Debug, substitute `x64-debug`; `ctest --preset x64-debug` is also provided. 
 
 ## Tests
 
-Ordinary tests do not call paid providers. They use deterministic fakes, temporary databases, and some local loopback HTTP servers; the Windows compaction crash suite uses controlled child processes. The suite covers workflow/planner validation, workspace boundaries, proposal review/Apply, persistence, readiness, provider contracts, accounting, startup recovery, and real-QML loading.
+Ordinary tests do not call paid providers or require a running Ollama server. They use deterministic fakes, temporary databases, and some local loopback HTTP servers; the Windows compaction crash suite uses controlled child processes. The suite covers workflow/planner validation, workspace boundaries, proposal review/Apply, persistence, readiness, provider contracts, accounting, startup recovery, and real-QML loading.
 
 Release test executables retain their `assert()` checks; a dedicated canary detects disabled assertions. The [Windows CI workflow](.github/workflows/windows-ci.yml) builds and tests Debug and Release. Check [Actions](https://github.com/justVladislav/AI_Orchestrator/actions) for the result of the specific commit you use.
 
@@ -207,10 +229,10 @@ The package includes application/dependency licence texts, Qt attribution/SPDX i
 
 The manifest/parser checks are in [Test-ReleasePackaging.ps1](packaging/verify/Test-ReleasePackaging.ps1). The [portable guide](packaging/README-portable.txt) and [clean-machine checklist](packaging/verify/CLEAN-MACHINE-CHECKLIST.md) describe launch and verification. The clean-profile script refuses an existing profile database; do not bypass it on an account holding real data.
 
-## Known limits in 1.0
+## Known limits
 
 - Comparison is experimental and partially implemented. Response synthesis and per-result retry are unavailable in 1.0. Automated scores use deterministic text heuristics and should not be interpreted as proof of answer correctness or model quality.
-- Real-provider execution implements OpenAI and Anthropic adapters only. The `openai_compatible` and `local` provider kinds may be stored, but their execution adapters are not implemented in 1.0.
+- Local/OpenAI-compatible execution implements Chat Completions against same-computer servers. Maintainer live checks covered one gemma4:26b configuration and Create proposals with one or two tasks at Parallelism 1. The successful two-task run used Max output 16384 and Retry; per-proposal diff review and intermediate workspace auditing were not fully recorded. Backend verification for that canary checked file existence; output bytes were independently checked afterwards. Modify/Delete, more tasks, higher parallelism, other models/servers, repeatability and build/lint/test verification of local-model output are not live-certified. See the [validation boundary](docs/releases/1.1.0.md#validation-boundary).
 - Project verification supports MSVC x64/CMake presets, not MinGW or ARM. Qt project-template generation and a full verification-profile editor are not included.
 - The portable executable is unsigned; there is no installer.
 - Large single-worker tasks can exceed a provider's output/turn limits. A failed model attempt is not proof that a proposed feature was delivered.

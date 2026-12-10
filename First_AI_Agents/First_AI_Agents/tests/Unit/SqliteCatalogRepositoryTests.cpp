@@ -15,6 +15,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "SqliteSchema.hpp"
+namespace { constexpr int kLatestSchemaVersion = ai::infrastructure::sqlite_detail::supportedSchemaVersion; }
 
 namespace {
 using namespace ai::application;
@@ -978,9 +980,91 @@ void testCorruptProfileRowsFailClosed()
 }
 } // namespace
 
+// First column of the first row of `statement` as text, read on a separate raw connection (so the check does not go through
+// the repository code under test). The statements used here return text without NUL characters (hex(), PRAGMA, DDL).
+std::string scalarText(const Workspace& workspace, const char* statement)
+{
+    sqlite3* handle = nullptr;
+    const auto path = workspace.databasePath.generic_u8string();
+    require(sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &handle, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK,
+        "Could not open a raw read connection");
+    sqlite3_stmt* prepared = nullptr;
+    const bool prepareOk = sqlite3_prepare_v2(handle, statement, -1, &prepared, nullptr) == SQLITE_OK;
+    std::string value;
+    bool hasRow = false;
+    if (prepareOk && sqlite3_step(prepared) == SQLITE_ROW) {
+        hasRow = true;
+        const auto* text = sqlite3_column_text(prepared, 0);
+        if (text != nullptr) value = reinterpret_cast<const char*>(text);
+    }
+    sqlite3_finalize(prepared);
+    sqlite3_close(handle);
+    require(prepareOk && hasRow, "A raw introspection statement returned no row");
+    return value;
+}
+
+void requireText(const std::string& actual, const std::string& expected, const char* message)
+{
+    if (actual != expected) {
+        throw std::runtime_error(std::string(message) + " [actual: " + actual + "; expected: " + expected + "]");
+    }
+}
+
+// L1-3b: an address stored with an embedded NUL (legacy text) must come back as exactly the same BYTES. The reader used to build
+// the string from a C string and lost everything after the NUL before any comparison or write could see it.
+void testProviderAddressBytesSurviveEmbeddedNul()
+{
+    Workspace workspace;
+    const auto database = workspace.open();
+
+    // Facts about the schema a freshly migrated test database really has (not read from the source).
+    require(scalarText(workspace, "PRAGMA user_version") == std::to_string(kLatestSchemaVersion), "A freshly migrated database must be at the latest schema version");
+    const std::string ddl = scalarText(workspace, "SELECT sql FROM sqlite_master WHERE type='table' AND name='providers'");
+    require(ddl.find("kind TEXT NOT NULL CHECK(kind IN ('openai','anthropic','openai_compatible','local'))") != std::string::npos,
+        "providers.kind must keep its four-value CHECK");
+    require(ddl.find("base_url TEXT NOT NULL") != std::string::npos, "providers.base_url must be TEXT NOT NULL");
+    require(ddl.find("credential_reference TEXT,") != std::string::npos, "providers.credential_reference must be nullable TEXT");
+
+    SqliteProviderRepository providers(database);
+    const std::string head = "http://localhost:11434/v1";
+    const std::string bytes = head + std::string(1, '\0') + "tail-after-nul";
+    require(bytes.size() == 40, "Test input must be 40 bytes (25 + NUL + 14)");
+    const std::string expectedHex = "687474703A2F2F6C6F63616C686F73743A31313433342F7631007461696C2D61667465722D6E756C";   // SQLite hex() is upper case
+
+    Provider legacy = provider("provider-nul", at(1000), std::string("provider:provider-nul"));
+    legacy.baseUrl = bytes;
+    require(providers.insert(legacy).success(), "Could not insert the legacy provider");
+
+    // What is really on disk, as bytes.
+    requireText(scalarText(workspace, "SELECT hex(CAST(base_url AS BLOB)) FROM providers WHERE id='provider-nul'"), expectedHex,
+        "The stored bytes of the address must be all 40 bytes");
+    requireText(scalarText(workspace, "SELECT length(CAST(base_url AS BLOB)) FROM providers WHERE id='provider-nul'"), "40",
+        "The stored byte length must be 40");
+
+    const auto found = providers.findById("provider-nul");
+    require(found.success() && found.value().has_value(), "The legacy provider must be readable");
+    require(found.value()->baseUrl.size() == 40, "findById must return all 40 bytes of the address (the reader cut it at the NUL)");
+    require(found.value()->baseUrl == bytes, "findById must return exactly the stored bytes");
+    const auto listed = providers.listAll();
+    require(listed.success() && listed.value().size() == 1 && listed.value()[0].baseUrl == bytes,
+        "listAll must return exactly the stored bytes");
+
+    // A rename that rewrites the row from the value that was read must leave the address byte-identical.
+    Provider renamed = *found.value();
+    renamed.name = "Renamed legacy";
+    require(providers.update(renamed).success(), "Renaming the legacy provider failed");
+    requireText(scalarText(workspace, "SELECT hex(CAST(base_url AS BLOB)) FROM providers WHERE id='provider-nul'"), expectedHex,
+        "After a rename the stored address bytes must be unchanged");
+    const auto afterRename = providers.findById("provider-nul");
+    require(afterRename.success() && afterRename.value().has_value() && afterRename.value()->baseUrl == bytes
+            && afterRename.value()->name == "Renamed legacy",
+        "After a rename the address bytes read back must be unchanged");
+}
+
 int main()
 {
     try {
+        testProviderAddressBytesSurviveEmbeddedNul();
         testProviderRoundTripOrderingAndLifetime();
         testProviderDuplicateUpdateAndMissing();
         testProviderConstraintFailuresDoNotPoisonConnection();
@@ -995,7 +1079,7 @@ int main()
         testProfileUpdateReplacesRosterAtomically();
         testSetDefaultProfileIsAtomic();
         testCorruptProfileRowsFailClosed();
-        std::cout << "SQLite Catalog contracts: 14 passed\n";
+        std::cout << "SQLite Catalog contracts: 15 passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "SQLite Catalog contracts failed: " << error.what() << '\n';

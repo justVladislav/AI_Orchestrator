@@ -37,6 +37,12 @@
 #include "ProjectMemoryOutcomeQmlTests.hpp"
 #include "ProjectCostQmlTests.hpp"
 #include "CompactionCoverageQmlTests.hpp"
+#include "ModelAgentAdmissionQmlTests.hpp"
+#include "ModelPriceDeclarationQmlTests.hpp"
+#include "ModelContextDeclarationQmlTests.hpp"
+#include "LocalRequestLimitQmlTests.hpp"
+#include "DraftsPopupReadinessTests.hpp"
+#include "../test_support/PopupTestSupport.hpp"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -1348,6 +1354,7 @@ Item {
         color: "#334455"
     }
     ManifestRosterSection {
+        id: roster
         objectName: "roster"
         x: 10; y: chart.y + chart.height + 12 + 40 + 10
         width: root.rosterWidth
@@ -1361,6 +1368,119 @@ Item {
             readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
                 lead: false, participation: "assigned", usage: usage })]
             readonly property var usageRunTotal: usage
+        }
+    }
+    ManifestRosterSection {
+        id: rosterGapOnly
+        objectName: "rosterGapOnly"
+        x: 10; y: roster.y + roster.height + 10
+        width: root.rosterWidth
+        hostWindow: root.hostRef; colors: root.colorsRef
+        controller: QtObject {
+            readonly property bool hasManifest: true
+            readonly property string routingMode: "roster"
+            readonly property bool usageAvailable: true
+            readonly property var usage: ({ priceState: "partial", costText: "$0.2507", unknownPriceExecutions: 0, executions: 3, inputTokens: "1.2M", outputTokens: "88K", failed: 0, interrupted: 0, inFlight: 0, usageIncomplete: true, unrecordedUsageExecutions: 1, unrecordedUsageTurns: 2, incompleteCostExecutions: 1 })
+            readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
+                lead: false, participation: "assigned", usage: usage })]
+            readonly property var usageRunTotal: usage
+        }
+    }
+    ManifestRosterSection {
+        id: rosterPriceOnly
+        objectName: "rosterPriceOnly"
+        x: 10; y: rosterGapOnly.y + rosterGapOnly.height + 10
+        width: root.rosterWidth
+        hostWindow: root.hostRef; colors: root.colorsRef
+        controller: QtObject {
+            readonly property bool hasManifest: true
+            readonly property string routingMode: "roster"
+            readonly property bool usageAvailable: true
+            readonly property var usage: ({ priceState: "partial", costText: "$0.2507", unknownPriceExecutions: 1, executions: 3, inputTokens: "1.2M", outputTokens: "88K", failed: 0, interrupted: 0, inFlight: 0, usageIncomplete: false, unrecordedUsageExecutions: 0, unrecordedUsageTurns: 0, incompleteCostExecutions: 1 })
+            readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
+                lead: false, participation: "assigned", usage: usage })]
+            readonly property var usageRunTotal: usage
+        }
+    }
+    ManifestRosterSection {
+        id: rosterBoth
+        objectName: "rosterBoth"
+        x: 10; y: rosterPriceOnly.y + rosterPriceOnly.height + 10
+        width: root.rosterWidth
+        hostWindow: root.hostRef; colors: root.colorsRef
+        controller: QtObject {
+            readonly property bool hasManifest: true
+            readonly property string routingMode: "roster"
+            readonly property bool usageAvailable: true
+            readonly property var usage: ({ priceState: "partial", costText: "$0.2507", unknownPriceExecutions: 1, executions: 3, inputTokens: "1.2M", outputTokens: "88K", failed: 0, interrupted: 0, inFlight: 0, usageIncomplete: true, unrecordedUsageExecutions: 1, unrecordedUsageTurns: 1, incompleteCostExecutions: 2 })
+            readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
+                lead: false, participation: "assigned", usage: usage })]
+            readonly property var usageRunTotal: usage
+        }
+    }
+    ManifestRosterSection {
+        id: rosterGapUnknown
+        objectName: "rosterGapUnknown"
+        x: 10; y: rosterBoth.y + rosterBoth.height + 10
+        width: root.rosterWidth
+        hostWindow: root.hostRef; colors: root.colorsRef
+        controller: QtObject {
+            readonly property bool hasManifest: true
+            readonly property string routingMode: "roster"
+            readonly property bool usageAvailable: true
+            readonly property var usage: ({ priceState: "unknown", costText: "", unknownPriceExecutions: 0, executions: 1, inputTokens: "17", outputTokens: "3", failed: 0, interrupted: 0, inFlight: 0, usageIncomplete: true, unrecordedUsageExecutions: 1, unrecordedUsageTurns: 1, incompleteCostExecutions: 1 })
+            readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
+                lead: false, participation: "assigned", usage: usage })]
+            readonly property var usageRunTotal: usage
+        }
+    }
+    ManifestRosterSection {
+        id: rosterPriceUnknown
+        objectName: "rosterPriceUnknown"
+        x: 10; y: rosterGapUnknown.y + rosterGapUnknown.height + 10
+        width: root.rosterWidth
+        hostWindow: root.hostRef; colors: root.colorsRef
+        controller: QtObject {
+            readonly property bool hasManifest: true
+            readonly property string routingMode: "roster"
+            readonly property bool usageAvailable: true
+            readonly property var usage: ({ priceState: "unknown", costText: "", unknownPriceExecutions: 1, executions: 1, inputTokens: "17", outputTokens: "3", failed: 0, interrupted: 0, inFlight: 0, usageIncomplete: false, unrecordedUsageExecutions: 0, unrecordedUsageTurns: 0, incompleteCostExecutions: 1 })
+            readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
+                lead: false, participation: "assigned", usage: usage })]
+            readonly property var usageRunTotal: usage
+        }
+    }
+    ManifestRosterSection {
+        id: rosterBothUnknown
+        objectName: "rosterBothUnknown"
+        x: 10; y: rosterPriceUnknown.y + rosterPriceUnknown.height + 10
+        width: root.rosterWidth
+        hostWindow: root.hostRef; colors: root.colorsRef
+        controller: QtObject {
+            readonly property bool hasManifest: true
+            readonly property string routingMode: "roster"
+            readonly property bool usageAvailable: true
+            readonly property var usage: ({ priceState: "unknown", costText: "", unknownPriceExecutions: 1, executions: 1, inputTokens: "17", outputTokens: "3", failed: 0, interrupted: 0, inFlight: 0, usageIncomplete: true, unrecordedUsageExecutions: 1, unrecordedUsageTurns: 1, incompleteCostExecutions: 1 })
+            readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
+                lead: false, participation: "assigned", usage: usage })]
+            readonly property var usageRunTotal: usage
+        }
+    }
+    ManifestRosterSection {
+        id: rosterUnknownDynamic
+        objectName: "rosterUnknownDynamic"
+        x: 10; y: rosterBothUnknown.y + rosterBothUnknown.height + 10
+        width: root.rosterWidth
+        hostWindow: root.hostRef; colors: root.colorsRef
+        controller: QtObject {
+            id: dynamicController
+            readonly property bool hasManifest: true
+            readonly property string routingMode: "roster"
+            readonly property bool usageAvailable: true
+            property var usage: ({ priceState: "unknown", costText: "", unknownPriceExecutions: 0, executions: 1, inputTokens: "17", outputTokens: "3", failed: 0, interrupted: 0, inFlight: 0, usageIncomplete: true, unrecordedUsageExecutions: 1, unrecordedUsageTurns: 1, incompleteCostExecutions: 1 })
+            readonly property var routingMembers: [({ memberId: "worker-1", role: "implementer", label: "OpenAI GPT 5.6 Sol",
+                lead: false, participation: "assigned", usage: dynamicController.usage })]
+            readonly property var usageRunTotal: dynamicController.usage
         }
     }
     OverviewProviderDetailsPopup {
@@ -1553,6 +1673,101 @@ Item {
         assertTextFits(total, "roster run-total line");
         const QRectF rosterRect = sceneRectOf(roster);
         assert(inside(line, rosterRect) && inside(total, rosterRect) && !overlaps(line, total));
+    }
+    // L4-h B2 (T8): the roster line names a usage gap and no longer blames an unset price for it; a price-only line is unchanged.
+    for (const double width : {420.0, 300.0}) {
+        setRoot("rosterWidth", width);
+        const QString gapSentence = QStringLiteral("Token usage incomplete. Some provider turns have no recorded usage. Token and cost totals are incomplete.");
+        const auto lineOf = [&](const char* rosterName) {
+            auto* roster = visualChildNamed(root, QString::fromLatin1(rosterName));
+            assert(roster != nullptr);
+            auto* line = visualChildNamed(roster, QStringLiteral("rosterUsageText"));
+            auto* total = visualChildNamed(roster, QStringLiteral("rosterUsageTotalText"));
+            assert(line && total && flag(line, "visible") && flag(total, "visible"));
+            assertTextFits(line, "roster gap usage line");
+            assertTextFits(total, "roster gap run-total line");
+            assert(inside(line, sceneRectOf(roster)) && inside(total, sceneRectOf(roster)) && !overlaps(line, total));
+            return line->property("text").toString();
+        };
+        const QString gapOnly = lineOf("rosterGapOnly");
+        assert(gapOnly.contains(QStringLiteral("1.2M in / 88K out recorded")));
+        assert(gapOnly.contains(QStringLiteral("incomplete estimate: $0.2507 recorded, total unknown")));
+        assert(gapOnly.contains(gapSentence));
+        assert(!gapOnly.contains(QStringLiteral("price unset")) && !gapOnly.contains(QStringLiteral("some price")));
+        const QString priceOnly = lineOf("rosterPriceOnly");
+        assert(priceOnly.contains(QStringLiteral("some price unset for 1 execution(s)")));
+        assert(priceOnly.contains(QStringLiteral("1.2M in / 88K out")));
+        assert(!priceOnly.contains(QStringLiteral("Token usage incomplete")) && !priceOnly.contains(QStringLiteral("out recorded")));
+        const QString both = lineOf("rosterBoth");
+        assert(both.contains(QStringLiteral("some price unset for 1 execution(s)")) && both.contains(gapSentence)
+               && both.contains(QStringLiteral("1.2M in / 88K out recorded")));
+    }
+    // L4-h B2 follow-up R2: priceState "unknown" with a pure usage gap says the TOTAL is unknown (the price is known); an unset price keeps its
+    // own wording; both reasons show both. Real text objects of the live roster, the member line AND the Run-total line, at both widths.
+    for (const double width : {420.0, 300.0}) {
+        setRoot("rosterWidth", width);
+        const QString gapSentence = QStringLiteral("Token usage incomplete. Some provider turns have no recorded usage. Token and cost totals are incomplete.");
+        const auto expectText = [](const QString& text, bool ok, const char* what) {
+            if (!ok) std::fprintf(stderr, "roster unknown-state check failed: %s | actual text: %s\n", what, qPrintable(text));
+            assert(ok);
+        };
+        const auto linesOf = [&](QObject* roster) {
+            assert(roster != nullptr);
+            auto* line = visualChildNamed(roster, QStringLiteral("rosterUsageText"));
+            auto* total = visualChildNamed(roster, QStringLiteral("rosterUsageTotalText"));
+            assert(line && total && flag(line, "visible") && flag(total, "visible"));
+            assertTextFits(line, "roster unknown usage line");
+            assertTextFits(total, "roster unknown run-total line");
+            assert(inside(line, sceneRectOf(roster)) && inside(total, sceneRectOf(roster)) && !overlaps(line, total));
+            return QStringList {line->property("text").toString(), total->property("text").toString()};
+        };
+        const auto checkPureGap = [&](const QStringList& lines) {
+            for (const QString& text : lines) {
+                expectText(text, text.contains(QStringLiteral("17 in / 3 out recorded")), "pure gap: recorded tokens");
+                expectText(text, text.contains(gapSentence), "pure gap: the usage warning");
+                expectText(text, text.contains(QStringLiteral("cost unknown")), "pure gap: cost unknown");
+                expectText(text, !text.contains(QStringLiteral("price unknown")) && !text.contains(QStringLiteral("price unset"))
+                                     && !text.contains(QStringLiteral("$0")), "pure gap: no price accusation, no exact zero");
+            }
+        };
+        const auto checkPriceOnly = [&](const QStringList& lines) {
+            for (const QString& text : lines) {
+                expectText(text, text.contains(QStringLiteral("price unknown")), "price only: price unknown");
+                expectText(text, text.contains(QStringLiteral("17 in / 3 out")) && !text.contains(QStringLiteral("out recorded")), "price only: plain tokens");
+                expectText(text, !text.contains(QStringLiteral("Token usage incomplete")) && !text.contains(QStringLiteral("cost unknown")),
+                    "price only: no usage warning, no cost unknown");
+            }
+        };
+        const auto checkBoth = [&](const QStringList& lines) {
+            for (const QString& text : lines) {
+                expectText(text, text.contains(QStringLiteral("price unknown")) && text.contains(gapSentence)
+                                     && text.contains(QStringLiteral("17 in / 3 out recorded")), "both: both reasons are visible");
+                expectText(text, !text.contains(QStringLiteral("cost unknown")) && !text.contains(QStringLiteral("$0")), "both: no invented zero");
+            }
+        };
+        checkPureGap(linesOf(visualChildNamed(root, QStringLiteral("rosterGapUnknown"))));
+        checkPriceOnly(linesOf(visualChildNamed(root, QStringLiteral("rosterPriceUnknown"))));
+        checkBoth(linesOf(visualChildNamed(root, QStringLiteral("rosterBothUnknown"))));
+        // the same bindings follow a change of the Backend map: pure gap -> price only -> both -> pure gap
+        auto* dynamicRoster = visualChildNamed(root, QStringLiteral("rosterUnknownDynamic"));
+        assert(dynamicRoster != nullptr);
+        auto* dynamicController = dynamicRoster->property("controller").value<QObject*>();
+        assert(dynamicController != nullptr);
+        const auto usageMap = [](bool priceUnset, bool gap) {
+            return QVariantMap {{"priceState", "unknown"}, {"costText", ""}, {"unknownPriceExecutions", priceUnset ? 1 : 0}, {"executions", 1},
+                {"inputTokens", "17"}, {"outputTokens", "3"}, {"failed", 0}, {"interrupted", 0}, {"inFlight", 0}, {"usageIncomplete", gap},
+                {"unrecordedUsageExecutions", gap ? 1 : 0}, {"unrecordedUsageTurns", gap ? 1 : 0}, {"incompleteCostExecutions", 1}};
+        };
+        checkPureGap(linesOf(dynamicRoster));
+        assert(dynamicController->setProperty("usage", usageMap(true, false)));
+        settle(30);
+        checkPriceOnly(linesOf(dynamicRoster));
+        assert(dynamicController->setProperty("usage", usageMap(true, true)));
+        settle(30);
+        checkBoth(linesOf(dynamicRoster));
+        assert(dynamicController->setProperty("usage", usageMap(false, true)));
+        settle(30);
+        checkPureGap(linesOf(dynamicRoster));
     }
     checkpoint("C2-A layout: roster usage lines verified");
     // The per-model row of the provider popup: same wording, same requirement, at the popup's normal and narrow widths.
@@ -1942,12 +2157,47 @@ int main(int argc, char* argv[])
         checkpoint("project-memory cost scenarios passed");
         return 0;
     }
+    // Scoped run of the L4-h C1 permission scenarios only: the same function as in the full run below.
+    if (argc == 2 && std::string(argv[1]) == "--model-agent-admission-only") {
+        runModelAgentAdmissionQmlTests(engine, window, projectsPage->property("colors"));
+        assert(qmlWarnings.isEmpty() && "QML runtime warnings were emitted");
+        checkpoint("model agent admission scenarios passed");
+        return 0;
+    }
+    // Scoped run of the L2-2 price declaration scenarios only: the same function as in the full run below.
+    if (argc == 2 && std::string(argv[1]) == "--model-price-declaration-only") {
+        runModelPriceDeclarationQmlTests(engine, window, projectsPage->property("colors"));
+        assert(qmlWarnings.isEmpty() && "QML runtime warnings were emitted");
+        checkpoint("model price declaration scenarios passed");
+        return 0;
+    }
+    // Scoped run of the L5-1 context declaration scenarios only: the same function as in the full run below.
+    if (argc == 2 && std::string(argv[1]) == "--model-context-declaration-only") {
+        runModelContextDeclarationQmlTests(engine, window, projectsPage->property("colors"));
+        assert(qmlWarnings.isEmpty() && "QML runtime warnings were emitted");
+        checkpoint("model context declaration scenarios passed");
+        return 0;
+    }
+    // Scoped run of the P2-2 local request limit scenarios only: the same function as in the full run below.
+    if (argc == 2 && std::string(argv[1]) == "--local-request-limits-only") {
+        runLocalRequestLimitQmlTests(engine, window, projectsPage->property("colors"));
+        assert(qmlWarnings.isEmpty() && "QML runtime warnings were emitted");
+        checkpoint("local request limit scenarios passed");
+        return 0;
+    }
     // Scoped run of the A1-min project cost scenarios only: the same function as in the full run below.
     if (argc == 2 && std::string(argv[1]) == "--project-cost-only") {
         runProjectCostQmlTests(engine, window, projectsPage->property("colors"));
         runCompactionCoverageQmlTests(engine, window, projectsPage->property("colors"));
         assert(qmlWarnings.isEmpty() && "QML runtime warnings were emitted");
         checkpoint("project cost scenarios passed");
+        return 0;
+    }
+
+    runDraftsPopupReadinessTests(engine, window, projectsPage->property("colors"));
+    if (argc == 2 && std::string(argv[1]) == "--drafts-readiness-only") {
+        assert(qmlWarnings.isEmpty() && "QML runtime warnings were emitted");
+        checkpoint("Drafts popup readiness scenarios passed");
         return 0;
     }
 
@@ -2706,6 +2956,14 @@ int main(int argc, char* argv[])
     runProjectMemoryOutcomeQmlTests(engine, window, projectsPage->property("colors"));
     runProjectCostQmlTests(engine, window, projectsPage->property("colors"));
     runCompactionCoverageQmlTests(engine, window, projectsPage->property("colors"));
+    // L4-h C1: the per-model agent-tool permission (the Providers form and the New Run roster row).
+    runModelAgentAdmissionQmlTests(engine, window, projectsPage->property("colors"));
+    // L2-2: the owner's price declaration of a model (the pricing dialog, the Providers page and the details panel).
+    runModelPriceDeclarationQmlTests(engine, window, projectsPage->property("colors"));
+    // L5-1: the configured context settings of the chosen model in the New Run roster row.
+    runModelContextDeclarationQmlTests(engine, window, projectsPage->property("colors"));
+    // P2-2: the owner's control of the local request limit (the Providers details panel).
+    runLocalRequestLimitQmlTests(engine, window, projectsPage->property("colors"));
 
     // Durable Run warnings (a diagnostic artifact that could not be stored): a Run without any has no section; with
     // warnings the section appears and shows every one of them.
@@ -5770,6 +6028,9 @@ int main(int argc, char* argv[])
             draftsDialogObject = draftsLoader->property("item").value<QObject*>();
             return draftsDialogObject != nullptr && itemsBelow(contentOf(draftsDialogObject), "draftGroupBadge").size() == 2;
         }, [] { return std::string("the two plan badges of the Drafts dialog"); }, 10s));
+        // Loader completion precedes Qt.callLater(open) in RunsPage. Existing
+        // delegates do not prove visibility; wait for the Popup lifecycle.
+        assert(ai::ui::test_support::waitForPopupOpened(draftsDialogObject));
         QQuickItem* draftsContent = contentOf(draftsDialogObject);
         QStringList groupBadges;
         for (QQuickItem* badge : itemsBelow(draftsContent, "draftGroupBadge")) {
@@ -5784,6 +6045,9 @@ int main(int argc, char* argv[])
             secondOfTwo = secondOfTwo || label.contains(QStringLiteral("Draft #2"));
         }
         assert(firstOfTwo && secondOfTwo);
+        std::fprintf(stderr, "[drafts-badges] opened=%d origin=%d dependency=%d edited=%d\n",
+            draftsDialogObject->property("opened").toBool(), visibleCount(draftsContent, "draftOriginBadge"),
+            visibleCount(draftsContent, "draftDependencyBadge"), visibleCount(draftsContent, "draftEditedBadge"));
         assert(visibleCount(draftsContent, "draftOriginBadge") == 2 && visibleCount(draftsContent, "draftDependencyBadge") == 1
                && visibleCount(draftsContent, "draftEditedBadge") == 0
                && "Only the dependent draft shows a dependency; none is edited");
@@ -5899,6 +6163,7 @@ int main(int argc, char* argv[])
                 reopened = reopenedLoader->property("item").value<QObject*>();
                 return reopened != nullptr && itemsBelow(contentOf(reopened), "draftGroupBadge").size() == 1;
             }, [] { return std::string("one plan badge after the deletion"); }, 10s));
+            assert(ai::ui::test_support::waitForPopupOpened(reopened));
             const QString survivorLabel = itemsBelow(contentOf(reopened), "draftGroupBadge").constFirst()->property("label").toString();
             assert(survivorLabel.contains(QStringLiteral("Draft #2")) && survivorLabel.contains(QStringLiteral("1 draft remaining"))
                    && !survivorLabel.contains(QStringLiteral("2 of 1")) && "The survivor keeps its own number");

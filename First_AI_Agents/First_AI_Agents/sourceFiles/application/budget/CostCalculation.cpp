@@ -370,6 +370,37 @@ bool longContextPartitionIsValid(const models::TokenUsage& usage) noexcept
     return countersConsistent(remainder) && usage.cacheBreakdownIsConsistent();
 }
 
+namespace {
+
+// L2-1: usage of a model whose owner declared it free. Reached ONLY after the declaration was seen; the free answer is the LAST step,
+// after the same trust/structure checks every other path makes - a free model never makes a malformed usage valid.
+//   - a declaration that contradicts the rates (a non-zero one of the ten) is not a declaration: the usage is priced as undeclared and
+//     is reported unknown, never as a known free;
+//   - the amount is exactly 0 and known only for an accounting-trusted usage whose cache breakdown, cache-duration detail and (when
+//     present) long-context partition are all consistent; the tokens themselves are untouched by this function.
+CostBreakdown priceExplicitFreeUsage(const Model& model, const models::TokenUsage& usage)
+{
+    if (checkModelPriceDeclaration(model) != ModelPriceDeclarationProblem::None) {
+        Model undeclared = model;
+        undeclared.priceDeclaration = ModelPriceDeclaration::Unspecified;
+        CostBreakdown result = computeAggregatedExecutionCostMicros(undeclared, usage);
+        result.priceKnown = false;
+        return result;
+    }
+    const bool partitionSound = usage.longContext.empty()
+        || (model.longContextPricing.enabled() && longContextPartitionIsValid(usage));
+    CostBreakdown result;
+    result.costMicros = 0;
+    result.priceKnown = usage.accountingTrusted
+        && usage.cacheBreakdownIsConsistent()
+        && checkCacheCreationDurationUsage(usage.cacheCreationInputTokens, usage.cacheCreationDuration)
+            == CacheCreationDurationUsageProblem::None
+        && partitionSound;
+    return result;
+}
+
+} // namespace
+
 CostBreakdown computeSingleResponseCostMicros(
     const Model& model,
     const models::TokenUsage& responseUsage)
@@ -387,6 +418,16 @@ CostBreakdown computeAggregatedExecutionCostMicros(
     const models::TokenUsage& accumulatedUsage)
 {
     const models::TokenUsage& usage = accumulatedUsage;
+    if (!isKnownModelPriceDeclaration(model.priceDeclaration)) {
+        // An unknown declaration (a cast value; no storage can produce one) is not evidence of anything: no known amount, whatever the usage.
+        CostBreakdown unknown;
+        unknown.costMicros = 0;
+        unknown.priceKnown = false;   // CostBreakdown defaults to priceKnown=true: say it explicitly
+        return unknown;
+    }
+    if (model.priceDeclaration == ModelPriceDeclaration::ExplicitFree) {
+        return priceExplicitFreeUsage(model, usage);
+    }
     if (usage.longContext.empty()) {
         // Every response was short (or the tier is off): the original calculation, exactly.
         CostBreakdown flat = priceUsageAtFlatRates(model, usage);

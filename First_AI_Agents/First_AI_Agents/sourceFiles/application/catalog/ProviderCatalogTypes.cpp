@@ -42,6 +42,78 @@ const char* longContextPricingProblemCode(LongContextPricingProblem problem) noe
     return "";
 }
 
+const char* modelPriceDeclarationToken(ModelPriceDeclaration declaration) noexcept
+{
+    switch (declaration) {
+    case ModelPriceDeclaration::Unspecified: return "unspecified";
+    case ModelPriceDeclaration::ExplicitFree: return "explicit_free";
+    }
+    return "";
+}
+
+std::optional<ModelPriceDeclaration> parseModelPriceDeclarationToken(std::string_view token) noexcept
+{
+    if (token == "unspecified") return ModelPriceDeclaration::Unspecified;
+    if (token == "explicit_free") return ModelPriceDeclaration::ExplicitFree;
+    return std::nullopt;
+}
+
+bool isKnownModelPriceDeclaration(ModelPriceDeclaration declaration) noexcept
+{
+    switch (declaration) {
+    case ModelPriceDeclaration::Unspecified:
+    case ModelPriceDeclaration::ExplicitFree:
+        return true;
+    }
+    return false;
+}
+
+const char* modelPriceDeclarationInvalidMessage() noexcept
+{
+    return "The price declaration must be exactly Unspecified or ExplicitFree";
+}
+
+bool modelHasNonZeroRate(const Model& model) noexcept
+{
+    const auto& tier = model.longContextPricing;
+    return model.inputPriceMicrosPerMillionTokens != 0
+        || model.outputPriceMicrosPerMillionTokens != 0
+        || model.cacheWritePriceMicrosPerMillionTokens != 0
+        || model.cacheReadPriceMicrosPerMillionTokens != 0
+        || model.cacheWriteOneHourPriceMicrosPerMillionTokens != 0
+        || tier.inputPriceMicrosPerMillionTokens != 0
+        || tier.outputPriceMicrosPerMillionTokens != 0
+        || tier.cacheWritePriceMicrosPerMillionTokens != 0
+        || tier.cacheReadPriceMicrosPerMillionTokens != 0
+        || tier.cacheWriteOneHourPriceMicrosPerMillionTokens != 0;
+}
+
+ModelPriceDeclarationProblem checkModelPriceDeclaration(const Model& model) noexcept
+{
+    return model.priceDeclaration == ModelPriceDeclaration::ExplicitFree && modelHasNonZeroRate(model)
+        ? ModelPriceDeclarationProblem::FreeWithNonZeroRate
+        : ModelPriceDeclarationProblem::None;
+}
+
+ModelPriceDeclaration provenPriceDeclaration(const Model& model) noexcept
+{
+    return model.priceDeclaration == ModelPriceDeclaration::ExplicitFree
+            && checkModelPriceDeclaration(model) == ModelPriceDeclarationProblem::None
+        ? ModelPriceDeclaration::ExplicitFree
+        : ModelPriceDeclaration::Unspecified;
+}
+
+const char* modelPriceDeclarationProblemMessage(ModelPriceDeclarationProblem problem) noexcept
+{
+    switch (problem) {
+    case ModelPriceDeclarationProblem::FreeWithNonZeroRate:
+        return "A model declared free must have all ten rates at zero; remove the free declaration before entering a price";
+    case ModelPriceDeclarationProblem::None:
+        break;
+    }
+    return "";
+}
+
 const char* longContextPricingProblemMessage(LongContextPricingProblem problem) noexcept
 {
     switch (problem) {

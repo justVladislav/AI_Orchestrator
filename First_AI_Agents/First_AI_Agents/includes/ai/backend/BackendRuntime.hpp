@@ -24,6 +24,7 @@
 #include "ai/application/analytics/ExecutionAnalyticsService.hpp"
 #include "ai/application/analytics/ProjectCostService.hpp"
 #include "ai/application/providers/ICredentialStore.hpp"
+#include "ai/application/providers/IModelDiscovery.hpp"
 #include "ai/application/execution/OrchestrationService.hpp"
 #include "ai/application/verification/VerificationBootstrapRetryService.hpp"
 #include "ai/application/execution/MockWorkflowRunner.hpp"
@@ -56,7 +57,16 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
+
+// P2-1: forward declarations only (the heavy headers stay out of this public header).
+namespace ai::application {
+class LocalRequestLimitService;
+}
+namespace ai::http {
+struct RequestSlotSnapshot;
+}
 
 namespace ai::backend {
 
@@ -121,6 +131,24 @@ struct BackendRuntimeConfig {
     /// only way to reach it from the Qt side is the explicit test-only BackendBridge(path, gate, parent) constructor. Declared last so that
     /// positional aggregate-init call sites keep compiling.
     std::shared_ptr<ai::application::IMockWorkflowGate> mockWorkflowGate;
+
+    /// L4-e: an EXPLICIT, trusted composition choice of THIS runtime (never derived from a provider kind, a URL, a price or a model
+    /// answer, never persisted, never a per-model capability). It matters only together with enableAgentToolExecution == true in a build
+    /// that has the real agent-session adapters: the runtime's agent session factory is then created with
+    /// CompatibleToolSchemaPolicy::ValidateInApplication, so that the local / openai_compatible sessions accept the unchanged strict tool
+    /// definitions and instead validate every returned call's exact arguments against its schema before the call is used (whole batch or
+    /// nothing; see CompatibleToolSchemaPolicy.hpp). That is a DIFFERENT guarantee from provider-enforced strict conformance, which these
+    /// servers do not confirm. false (the default): the pre-existing factory, strict tools are refused with
+    /// agent_session.strict_schema_unsupported. enableAgentToolExecution == false keeps its priority (the factory stays unavailable whatever
+    /// this says), and a build without real adapters never creates one because of it. The OpenAI / Anthropic sessions ignore it. No
+    /// production composition root sets it. Declared last so that positional aggregate-init call sites keep compiling.
+    ///
+    /// L4-h A2: with the same two preconditions (enableAgentToolExecution == true and a build with real agent-session adapters) this value
+    /// ALSO turns on the per-model agent-tool admission requirement: every agent member of a Run must be allowed by the user's permission on
+    /// its model (ProviderCatalogService::setModelAgentToolAdmission) - checked when the plan is resolved, again when a Run's routing is
+    /// resolved (so a Retry or a queued Run is covered) and a last time when the session is created, which then stays bound to the model it
+    /// was admitted for. false (the default) keeps all of that off, bit for bit as before. The name and type of this member are unchanged.
+    bool enableLocalApplicationValidatedAgentSessions {false};
 };
 
 /**
@@ -249,6 +277,24 @@ public:
     /// always-constructible, controlled-failure guarantee as the services
     /// above.
     [[nodiscard]] ai::application::ProviderCatalogService& providerCatalogService() noexcept;
+    // Read access to the ONE provider configuration gate (owned by the catalog service above); there is no second gate.
+    [[nodiscard]] const ai::application::ProviderConfigGate& providerConfigGate() const noexcept;
+
+    /// P2-1: the ONLY writer of the owner's per-resource limits of simultaneous local generation requests. It keeps the durable table and
+    /// the live request queue of THIS runtime in step (see LocalRequestLimitService). Always the same live object; without storage every
+    /// command ends with a typed error and the queue stays fail-closed. No UI uses it yet (P2-2); no limit is ever set by the runtime.
+    [[nodiscard]] ai::application::LocalRequestLimitService& localRequestLimitService() noexcept;
+    /// P2-1: a READ-ONLY copy of what THIS runtime's request queue holds for one resource key (active leases, waiters, the published
+    /// limit, readiness). There is no way to change the queue through it; the caller must include ai/http/RequestSlotRegistry.hpp.
+    [[nodiscard]] ai::http::RequestSlotSnapshot localRequestSlotSnapshot(const std::string& resourceKey) const;
+
+    /// L1-4c: the model-list discovery port of THIS runtime. Always the same live object (never nullptr, also when storage is
+    /// unavailable): a real adapter over this runtime's own catalog (and its one gate), credential store and a private HTTP client
+    /// when the build has real providers, otherwise an adapter that answers every call with the fixed error
+    /// `provider_runtime.unavailable`. No mock, anonymous or cloud fallback. Calling this accessor does no I/O and starts nothing; a
+    /// call of discover() is synchronous, and the owner of the call must keep this runtime alive until it returns. It makes no
+    /// repository or credential store thread safe and promises no deadline for the whole call. Nothing here imports or stores models.
+    [[nodiscard]] ai::application::IModelDiscovery& modelDiscovery() noexcept;
 
     /// Execution profile commands and queries. Not yet consumed by
     /// RunManager/OrchestrationService - see CODEX_CONTEXT.md for the
@@ -474,6 +520,12 @@ public:
     /// database opened successfully. Equivalent to
     /// agentToolExecutionService().storageAvailable().
     [[nodiscard]] bool agentToolExecutionAvailable() const noexcept;
+
+    /// L4-h C1: a copy, taken once when the runtime was built, of the SAME value that already switches the per-model agent-tool admission
+    /// requirement on (the A2 helper over the config). It is the immutable readiness of the COMPOSITION - the agent tools are enabled, the real
+    /// agent adapters are compiled in and the composition root chose the application-validated local sessions - and nothing else: no database
+    /// or server health check, no statement about any model, and no new switch (reading it changes nothing).
+    [[nodiscard]] bool agentAdmissionAvailable() const noexcept;
 
     /// Factory for provider-specific multi-turn agent sessions.
     /// Returns an always-failing unavailable adapter when

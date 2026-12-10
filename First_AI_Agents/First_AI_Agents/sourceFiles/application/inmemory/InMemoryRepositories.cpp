@@ -2,6 +2,7 @@
 
 #include "ai/application/artifacts/ArtifactPathPolicy.hpp"
 #include "ai/application/budget/CacheDurationAccounting.hpp"
+#include "ai/application/catalog/AgentToolAdmission.hpp"
 #include "ai/application/planning/RunDraftGroup.hpp"
 #include "ai/application/Sha256.hpp"
 
@@ -560,12 +561,21 @@ common::Result<std::vector<Provider>> InMemoryProviderRepository::listAll() cons
     return common::Result<std::vector<Provider>>::ok(std::move(providers));
 }
 
+InMemoryModelRepository::InMemoryModelRepository(const IProviderRepository& providers)
+    : providers_(&providers)
+{
+}
+
 common::Result<Model> InMemoryModelRepository::insert(Model model)
 {
     std::lock_guard lock(mutex_);
     if (models_.contains(model.id)) {
         return common::Result<Model>::failure(error("model.duplicate_id", "Model id already exists"));
     }
+    // A new model is never allowed: the permission is written only by grantAgentToolAdmission, never by an input Model.
+    model.agentToolAdmission.clear();
+    // L2-1: the same for the price declaration: a new model is Unspecified, only setPriceDeclaration declares it free.
+    model.priceDeclaration = ModelPriceDeclaration::Unspecified;
     models_.emplace(model.id, model);
     return common::Result<Model>::ok(std::move(model));
 }
@@ -581,6 +591,16 @@ common::Result<Model> InMemoryModelRepository::update(Model model)
     // setDefaultModel() below may change it, so an ordinary field update can
     // never accidentally clear or set the default flag.
     model.isDefault = it->second.isDefault;
+    // The same for the permission: the stored value is kept (a stale copy can never restore a revoked permission or drop a granted
+    // one) and the returned Model carries what is actually stored, not what the caller sent.
+    model.agentToolAdmission = it->second.agentToolAdmission;
+    // L2-1: and for the price declaration. The check is made against the STORED declaration inside this critical section, so a copy
+    // read before a grant can never write a rate under an active free declaration.
+    model.priceDeclaration = it->second.priceDeclaration;
+    if (checkModelPriceDeclaration(model) != ModelPriceDeclarationProblem::None) {
+        return common::Result<Model>::failure(error(kModelPriceConflictCode,
+            modelPriceDeclarationProblemMessage(ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
+    }
     models_[model.id] = model;
     return common::Result<Model>::ok(std::move(model));
 }
@@ -636,6 +656,82 @@ common::Result<void> InMemoryModelRepository::setDefaultModel(
         }
     }
     target->second.isDefault = true;
+    return common::Result<void>::ok();
+}
+
+common::Result<void> InMemoryModelRepository::grantAgentToolAdmission(const AgentToolAdmissionGrant& grant)
+{
+    if (providers_ == nullptr) {
+        // Nothing here knows the provider, so it cannot check the preconditions: it must not pretend to.
+        return common::Result<void>::failure(error("agent_admission.unsupported",
+            "This model repository has no provider repository to check the provider against."));
+    }
+    if (grant.modelId.empty() || grant.providerId.empty() || grant.expectedApiModelId.empty()
+        || grant.expectedProviderKind.empty()) {
+        return common::Result<void>::failure(
+            error("agent_admission.identity_invalid", "The agent admission identity is incomplete."));
+    }
+    if (!isWellFormedAgentToolAdmissionToken(grant.token)) {
+        return common::Result<void>::failure(
+            error("agent_admission.unrecognized", "The agent admission token is not a valid version 1 token."));
+    }
+
+    // Linearisation point: the whole check-and-write is one critical section of THIS repository, and the provider snapshot is
+    // read inside it (lock order: model repository, then provider repository). A provider edit that lands after the snapshot
+    // logically follows this grant and makes the stored token stale (BindingChanged) - exactly as in SQLite, where the
+    // provider is checked by the same statement that writes.
+    std::lock_guard lock(mutex_);
+    const auto it = models_.find(grant.modelId);
+    if (it == models_.end()) {
+        return common::Result<void>::failure(error("model.not_found", "Model not found"));
+    }
+    const auto provider = providers_->findById(grant.providerId);
+    if (!provider.success()) {
+        return common::Result<void>::failure(*provider.error());
+    }
+    const bool holds = it->second.providerId == grant.providerId
+        && it->second.apiModelId == grant.expectedApiModelId
+        && provider.value().has_value()
+        && provider.value()->kind == grant.expectedProviderKind
+        && provider.value()->baseUrl == grant.expectedProviderBaseUrl;
+    if (!holds) {
+        return common::Result<void>::failure(error("agent_admission.conflict",
+            "The model or the provider changed while the permission was being saved."));
+    }
+    it->second.agentToolAdmission = grant.token;
+    return common::Result<void>::ok();
+}
+
+common::Result<void> InMemoryModelRepository::revokeAgentToolAdmission(const ModelId& id)
+{
+    std::lock_guard lock(mutex_);
+    const auto it = models_.find(id);
+    if (it == models_.end()) {
+        return common::Result<void>::failure(error("model.not_found", "Model not found"));
+    }
+    it->second.agentToolAdmission.clear();
+    return common::Result<void>::ok();
+}
+
+common::Result<void> InMemoryModelRepository::setPriceDeclaration(const ModelId& id, ModelPriceDeclaration declaration)
+{
+    // The enum is closed: an unknown value is refused before the map is touched (it is never stored and never read as Unspecified).
+    if (!isKnownModelPriceDeclaration(declaration)) {
+        return common::Result<void>::failure(error(kModelPriceDeclarationInvalidCode, modelPriceDeclarationInvalidMessage()));
+    }
+    std::lock_guard lock(mutex_);
+    const auto it = models_.find(id);
+    if (it == models_.end()) {
+        return common::Result<void>::failure(error("model.not_found", "Model not found"));
+    }
+    // The rates are read inside the same critical section that writes: there is no window between the check and the write.
+    Model candidate = it->second;
+    candidate.priceDeclaration = declaration;
+    if (checkModelPriceDeclaration(candidate) != ModelPriceDeclarationProblem::None) {
+        return common::Result<void>::failure(error(kModelPriceConflictCode,
+            modelPriceDeclarationProblemMessage(ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
+    }
+    it->second.priceDeclaration = declaration;
     return common::Result<void>::ok();
 }
 

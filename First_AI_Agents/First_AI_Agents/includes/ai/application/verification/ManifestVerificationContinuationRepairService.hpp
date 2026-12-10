@@ -113,7 +113,14 @@ public:
         scratchProvider_ = provider;
     }
 
+    // L4-h A2: when true, repair() also requires the per-model agent-tool admission of the agent members of the continuation (through the
+    // routing builder; and, for a legacy continuation without a routing record, of its single inherited assignment) before any executor or
+    // provider work; a refusal finishes the child Run Failed with the policy's own agent_admission.* code. Default false (the old behaviour
+    // exactly). Set once while the runtime is composed, before any concurrent use.
+    void setRequireAgentToolAdmission(bool required) noexcept { requireAgentToolAdmission_ = required; }
+
 private:
+    bool requireAgentToolAdmission_ {false};
     IOutcomeBriefTrigger* outcomeBriefTrigger_ {nullptr};
     const IVerificationScratchRootProvider* scratchProvider_ {nullptr};
     [[nodiscard]] common::Result<void> finishChildRun(
