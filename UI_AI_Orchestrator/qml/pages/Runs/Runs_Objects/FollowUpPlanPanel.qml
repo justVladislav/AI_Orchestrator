@@ -111,7 +111,7 @@ Rectangle {
         if (!panel.controller)
             return
         panel.actionError = ""
-        quoteDialog.reset()
+        quoteDialog.resetPlanState()
         quoteDialog.kind = kind
         quoteDialog.projectId = String(panel.status.projectId || "")
         quoteDialog.sourceRunId = String(panel.status.runId || "")
@@ -137,7 +137,7 @@ Rectangle {
         if (!panel.controller || panel.requestState !== "quoted")
             return
         panel.actionError = ""
-        quoteDialog.reset()
+        quoteDialog.resetPlanState()
         quoteDialog.kind = String(panel.request.kind)
         quoteDialog.projectId = String(panel.request.projectId)
         quoteDialog.sourceRunId = String(panel.request.sourceRunId)
@@ -290,7 +290,7 @@ Rectangle {
         if (!panel.controller || panel.requestState !== "plan_ready")
             return
         panel.actionError = ""
-        reviewDialog.reset()
+        reviewDialog.resetPlanState()
         reviewDialog.mode = "follow_up"
         reviewDialog.lockedRunId = String(panel.request.sourceRunId)
         panel.applyReview(panel.controller.preview(String(panel.request.id)))

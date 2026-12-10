@@ -121,7 +121,7 @@ Dialog {
     }
 
     // Everything the page has put here is dropped; the paste field is cleared with it.
-    function reset() {
+    function resetPlanState() {
         dialog.preview = null
         dialog.creation = null
         dialog.errorText = ""

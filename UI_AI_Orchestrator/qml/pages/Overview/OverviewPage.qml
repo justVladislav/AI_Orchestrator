@@ -403,6 +403,7 @@ Item {
                     outputLabel: page.formatTokens(Number(model.outputTokens)),
                     costLabel: page.rowCostWording(model.priceState, model.costText),
                     priceIncomplete: Boolean(model.priceIncomplete),
+                    usageIncomplete: model.usageIncomplete === true,
                     averageLatencyMs: Number(model.ledgerAverageLatencyMs)
                 })
             }
@@ -411,6 +412,7 @@ Item {
                 tokensLabel: page.formatTokens(tokens),
                 costLabel: page.rowCostWording(item.priceState, item.costText),
                 priceIncomplete: item.priceIncomplete,
+                usageIncomplete: item.usageIncomplete === true,
                 share: Number(item.costShare),
                 shareBasis: item.shareBasis,
                 executionCount: Number(item.ledgerExecutionCount),
@@ -631,6 +633,7 @@ Item {
             required property string priceState
             required property string costText
             required property bool priceIncomplete
+            required property bool usageIncomplete
             required property real costShare
             required property string shareBasis
             required property var ledgerExecutionCount

@@ -1,9 +1,12 @@
 #include "ai/application/catalog/ProviderCatalogService.hpp"
 
 #include "ai/application/IdGenerator.hpp"
+#include "ai/application/catalog/AgentToolAdmission.hpp"
+#include "ai/application/providers/ProviderEndpoint.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <stdexcept>
 #include <utility>
 
 namespace ai::application {
@@ -41,12 +44,42 @@ common::Result<void> validateLongContextPricing(
         longContextPricingProblemCode(problem), longContextPricingProblemMessage(problem)));
 }
 
+// The address to STORE for a new or changed address of `kind`: "local"/"openai_compatible" are validated against the
+// accepted policy and stored in canonical form (never repaired); the fixed-endpoint kinds keep the given bytes.
+common::Result<std::string> addressToStore(const std::string& kind, const std::string& baseUrl)
+{
+    const auto configurable = usesConfigurableEndpoint(kind);
+    if (!configurable.success()) {
+        return common::Result<std::string>::failure(*configurable.error());
+    }
+    if (!configurable.value()) {
+        return common::Result<std::string>::ok(baseUrl);
+    }
+    const auto parsed = parseProviderEndpoint(kind, baseUrl);
+    if (!parsed.success()) {
+        return common::Result<std::string>::failure(*parsed.error());
+    }
+    return common::Result<std::string>::ok(parsed.value().endpoint.canonical());
+}
+
 } // namespace
 
 ProviderCatalogService::ProviderCatalogService(IProviderRepository& providers, IModelRepository& models)
     : providers_(providers)
     , models_(models)
 {
+}
+
+std::optional<common::Error> ProviderCatalogService::openMutationScope(
+    std::optional<MutationScope>& scope, const ProviderId& id)
+{
+    try {
+        scope.emplace(configGate_, id);
+    } catch (const std::overflow_error&) {
+        // Only the construction is guarded: the gate refused to open (range exhausted), nothing was changed.
+        return error("provider.config_gate_exhausted", "Provider configuration cannot be changed right now");
+    }
+    return std::nullopt;
 }
 
 common::Result<std::vector<Provider>> ProviderCatalogService::listProviders() const
@@ -70,11 +103,24 @@ common::Result<ProviderId> ProviderCatalogService::createProvider(CreateProvider
             error("provider.unknown_kind", "Provider kind must be one of: openai, anthropic, openai_compatible, local"));
     }
 
+    // A new address of a configurable kind is validated and stored canonically before anything is written.
+    auto address = addressToStore(request.kind, request.baseUrl);
+    if (!address.success()) {
+        return common::Result<ProviderId>::failure(*address.error());
+    }
+
     Provider provider;
     provider.id = generateUuid();
+
+    // Declared before the insert and destroyed after it: the new id is mutating for the whole write.
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openMutationScope(scope, provider.id)) {
+        return common::Result<ProviderId>::failure(*exhausted);
+    }
+
     provider.name = std::move(request.name);
     provider.kind = std::move(request.kind);
-    provider.baseUrl = std::move(request.baseUrl);
+    provider.baseUrl = std::move(address.value());
     provider.enabled = request.enabled;
     provider.credentialReference = std::move(request.credentialReference);
     provider.createdAt = std::chrono::system_clock::now();
@@ -98,6 +144,12 @@ common::Result<void> ProviderCatalogService::updateProvider(UpdateProviderReques
             error("provider.unknown_kind", "Provider kind must be one of: openai, anthropic, openai_compatible, local"));
     }
 
+    // Opened before the first read-modify-write step and closed after the last write, on every path.
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openMutationScope(scope, request.id)) {
+        return common::Result<void>::failure(*exhausted);
+    }
+
     const auto found = providers_.findById(request.id);
     if (!found.success()) {
         return common::Result<void>::failure(*found.error());
@@ -107,10 +159,54 @@ common::Result<void> ProviderCatalogService::updateProvider(UpdateProviderReques
     }
 
     Provider provider = *found.value();
+
+    // An address that is byte-for-byte the stored one under the same kind is NOT parsed, canonicalised or judged: legacy
+    // text (invalid, non-canonical, non-UTF-8, embedded NUL) survives unrelated edits. Any change of address or kind
+    // follows the rules of the NEW kind.
+    std::string newBaseUrl;
+    if (request.kind == provider.kind && request.baseUrl == provider.baseUrl) {
+        newBaseUrl = std::move(request.baseUrl);
+    } else {
+        auto address = addressToStore(request.kind, request.baseUrl);
+        if (!address.success()) {
+            return common::Result<void>::failure(*address.error());
+        }
+        newBaseUrl = std::move(address.value());
+    }
+
     provider.name = std::move(request.name);
     provider.kind = std::move(request.kind);
-    provider.baseUrl = std::move(request.baseUrl);
+    provider.baseUrl = std::move(newBaseUrl);
     provider.credentialReference = std::move(request.credentialReference);
+    provider.updatedAt = std::chrono::system_clock::now();
+
+    const auto updated = providers_.update(std::move(provider));
+    if (!updated.success()) {
+        return common::Result<void>::failure(*updated.error());
+    }
+    return common::Result<void>::ok();
+}
+
+common::Result<void> ProviderCatalogService::setCredentialReference(
+    const ProviderId& id, std::optional<std::string> credentialReference)
+{
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openMutationScope(scope, id)) {
+        return common::Result<void>::failure(*exhausted);
+    }
+
+    // The CURRENT stored provider is read here, so name/address/enabled changed since any earlier read by the caller are
+    // preserved; only the reference and the update time change.
+    const auto found = providers_.findById(id);
+    if (!found.success()) {
+        return common::Result<void>::failure(*found.error());
+    }
+    if (!found.value().has_value()) {
+        return common::Result<void>::failure(error("provider.not_found", "Provider not found"));
+    }
+
+    Provider provider = *found.value();
+    provider.credentialReference = std::move(credentialReference);
     provider.updatedAt = std::chrono::system_clock::now();
 
     const auto updated = providers_.update(std::move(provider));
@@ -122,6 +218,12 @@ common::Result<void> ProviderCatalogService::updateProvider(UpdateProviderReques
 
 common::Result<void> ProviderCatalogService::setProviderEnabled(const ProviderId& id, bool enabled)
 {
+    // This writes the whole provider row, so it must not change connection metadata behind the gate's back.
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openMutationScope(scope, id)) {
+        return common::Result<void>::failure(*exhausted);
+    }
+
     const auto found = providers_.findById(id);
     if (!found.success()) {
         return common::Result<void>::failure(*found.error());
@@ -260,6 +362,12 @@ common::Result<void> ProviderCatalogService::updateModel(UpdateModelRequest requ
     if (!longContext.success()) {
         return common::Result<void>::failure(*longContext.error());
     }
+    // L2-1: the stored declaration is kept (found above carries it); a rate that contradicts an active free declaration is refused
+    // here and again, atomically, by the repository.
+    if (checkModelPriceDeclaration(model) != ModelPriceDeclarationProblem::None) {
+        return common::Result<void>::failure(error(kModelPriceConflictCode,
+            modelPriceDeclarationProblemMessage(ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
+    }
     model.updatedAt = std::chrono::system_clock::now();
 
     const auto updated = models_.update(std::move(model));
@@ -293,6 +401,73 @@ common::Result<void> ProviderCatalogService::setModelEnabled(const ModelId& id, 
         return common::Result<void>::failure(*updated.error());
     }
     return common::Result<void>::ok();
+}
+
+common::Result<void> ProviderCatalogService::setModelAgentToolAdmission(const ModelId& id, bool granted)
+{
+    if (!granted) {
+        // Clearing needs no provider: a cloud, stale or malformed value is cleared the same way.
+        return models_.revokeAgentToolAdmission(id);
+    }
+
+    const auto foundModel = models_.findById(id);
+    if (!foundModel.success()) {
+        return common::Result<void>::failure(*foundModel.error());
+    }
+    if (!foundModel.value().has_value()) {
+        return common::Result<void>::failure(error("model.not_found", "Model not found"));
+    }
+    const Model& model = *foundModel.value();
+
+    const auto foundProvider = providers_.findById(model.providerId);
+    if (!foundProvider.success()) {
+        return common::Result<void>::failure(*foundProvider.error());
+    }
+    if (!foundProvider.value().has_value()) {
+        return common::Result<void>::failure(error("provider.not_found", "Provider not found"));
+    }
+    const Provider& provider = *foundProvider.value();
+
+    const auto token = buildAgentToolAdmissionToken(provider, model);
+    if (!token.success()) {
+        return common::Result<void>::failure(*token.error());
+    }
+
+    // The preconditions are the RAW stored values that were read above (not the canonical address): if any of them changed since,
+    // the repository answers "agent_admission.conflict" and writes nothing. No retry and no fresh token is substituted here.
+    AgentToolAdmissionGrant grant;
+    grant.modelId = model.id;
+    grant.providerId = provider.id;
+    grant.expectedApiModelId = model.apiModelId;
+    grant.expectedProviderKind = provider.kind;
+    grant.expectedProviderBaseUrl = provider.baseUrl;
+    grant.token = token.value();
+    return models_.grantAgentToolAdmission(grant);
+}
+
+common::Result<void> ProviderCatalogService::setModelPriceDeclaration(const ModelId& id, ModelPriceDeclaration declaration)
+{
+    // The enum is closed: an unknown value is refused here, before any read or write (the port refuses it again for a direct caller).
+    if (!isKnownModelPriceDeclaration(declaration)) {
+        return common::Result<void>::failure(error(kModelPriceDeclarationInvalidCode, modelPriceDeclarationInvalidMessage()));
+    }
+    if (declaration == ModelPriceDeclaration::ExplicitFree) {
+        const auto found = models_.findById(id);
+        if (!found.success()) {
+            return common::Result<void>::failure(*found.error());
+        }
+        if (!found.value().has_value()) {
+            return common::Result<void>::failure(error("model.not_found", "Model not found"));
+        }
+        // An early, readable refusal. It is NOT the guarantee: the port checks the rates again in the very write.
+        Model candidate = *found.value();
+        candidate.priceDeclaration = declaration;
+        if (checkModelPriceDeclaration(candidate) != ModelPriceDeclarationProblem::None) {
+            return common::Result<void>::failure(error(kModelPriceConflictCode,
+                modelPriceDeclarationProblemMessage(ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
+        }
+    }
+    return models_.setPriceDeclaration(id, declaration);
 }
 
 common::Result<void> ProviderCatalogService::deleteModel(const ModelId& id)

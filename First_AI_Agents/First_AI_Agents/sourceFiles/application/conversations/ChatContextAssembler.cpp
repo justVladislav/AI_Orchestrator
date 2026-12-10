@@ -14,10 +14,15 @@ common::Error contextError(std::string code, std::string message)
 
 } // namespace
 
-std::uint64_t estimateChatTokens(std::string_view text)
+std::uint64_t estimateChatTokensForBytes(std::uint64_t bytes) noexcept
 {
     constexpr std::uint64_t framingTokens = 8;
-    return framingTokens + std::max<std::uint64_t>(1, (text.size() + 2) / 3);
+    return framingTokens + std::max<std::uint64_t>(1, bytes / 3 + (bytes % 3 != 0 ? 1 : 0));
+}
+
+std::uint64_t estimateChatTokens(std::string_view text)
+{
+    return estimateChatTokensForBytes(static_cast<std::uint64_t>(text.size()));
 }
 
 common::Result<ChatContextAssembly> assembleChatContext(ChatContextAssemblyRequest request)

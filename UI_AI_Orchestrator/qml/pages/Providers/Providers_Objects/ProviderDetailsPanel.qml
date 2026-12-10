@@ -13,9 +13,21 @@ Rectangle {
     required property var colors
     required property var modelsModel
     property var providerData: null
+    // L1-6e: the ProviderConnectionController (the bridge's providerConnection) the connection panel reads; null: no panel data.
+    property var connection: null
+    // The page's provider snapshot: the panel names ANOTHER provider by it.
+    property var providersModel: []
+    // P2-2: the Backend's READY view of the local request limit of the shown provider and the fixed text of its last error (the page reads both;
+    // this panel never calls a controller). null / empty: the limit panel stays hidden.
+    property var localLimitView: null
+    property string localLimitError: ""
 
     signal editRequested()
-    signal testRequested(string providerId)
+    // The explicit actions of the connection panel; the page is the ONE place that runs them.
+    signal connectionCheckRequested(string providerId)
+    signal connectionCancelRequested()
+    signal connectionModelsRequested(string providerId)
+    signal connectionSetKeyRequested(string providerId)
     signal removeRequested()
     signal providerEnabledChangeRequested(string providerId, bool enabled)
     signal addCatalogModelsRequested(string providerId, string providerKind, string providerName)
@@ -27,6 +39,10 @@ Rectangle {
     signal modelEditRequested(var modelData)
     signal configureCredentialRequested(string providerId, string providerName)
     signal removeCredentialRequested(string providerId)
+    // P2-2: the explicit actions of the limit panel; the page is the ONE place that runs them.
+    signal localLimitSaveRequested(string providerId, string expectedResourceKey, string limitText)
+    signal localLimitClearRequested(string providerId, string expectedResourceKey)
+    signal localLimitReloadRequested()
 
     readonly property int visibleModelCount: {
         const countDependency = modelsModel.length
@@ -102,16 +118,6 @@ Rectangle {
                 }
 
                 ProviderActionButton {
-                    text: qsTr("Test (soon)")
-                    // ProviderCatalog currently stores metadata only; no
-                    // network health-check contract exists in Backend yet.
-                    enabled: false
-                    hostWindow: panel.hostWindow
-                    colors: panel.colors
-                    onClicked: panel.testRequested(panel.providerData.providerId)
-                }
-
-                ProviderActionButton {
                     objectName: "providerEditAction"
                     text: qsTr("Edit")
                     enabled: panel.providerData !== null
@@ -170,10 +176,31 @@ Rectangle {
                         Text { text: panel.providerData && panel.providerData.credentialState === "configured" ? "••••••••" : qsTr("Not configured"); color: panel.providerData && panel.providerData.credentialState === "configured" ? panel.colors.textPrimary : panel.colors.warning; font.pixelSize: panel.hostWindow.dp(10) }
                         Text { visible: panel.providerData && panel.providerData.credentialState === "configured"; text: qsTr("Configured"); color: panel.colors.success; font.pixelSize: panel.hostWindow.dp(9) }
                     }
-
-                    Text { text: qsTr("Last check"); color: panel.colors.textMuted; font.pixelSize: panel.hostWindow.dp(9) }
-                    Text { Layout.fillWidth: true; text: panel.providerData ? panel.providerData.lastCheck : "—"; color: panel.colors.textSecondary; font.pixelSize: panel.hostWindow.dp(10); elide: Text.ElideRight }
                 }
+            }
+
+            ProviderConnectionPanel {
+                objectName: "providerConnectionPanelHost"
+                hostWindow: panel.hostWindow
+                colors: panel.colors
+                connection: panel.connection
+                providerId: panel.providerData ? panel.providerData.providerId : ""
+                providersModel: panel.providersModel
+                onCheckRequested: id => panel.connectionCheckRequested(id)
+                onCancelRequested: panel.connectionCancelRequested()
+                onModelsRequested: id => panel.connectionModelsRequested(id)
+                onSetKeyRequested: id => panel.connectionSetKeyRequested(id)
+            }
+
+            LocalRequestLimitPanel {
+                objectName: "localRequestLimitPanelHost"
+                hostWindow: panel.hostWindow
+                colors: panel.colors
+                limitView: panel.localLimitView
+                errorText: panel.localLimitError
+                onSaveRequested: (providerId, expectedResourceKey, limitText) => panel.localLimitSaveRequested(providerId, expectedResourceKey, limitText)
+                onClearRequested: (providerId, expectedResourceKey) => panel.localLimitClearRequested(providerId, expectedResourceKey)
+                onReloadRequested: panel.localLimitReloadRequested()
             }
 
             RowLayout {
@@ -377,6 +404,10 @@ Rectangle {
                             required property string outputPrice
                             required property var inputPriceMicros
                             required property var outputPriceMicros
+                            // L2-2: the Backend's price projection (mode, fixed label, freshness): the row never derives "free" from a number.
+                            required property string priceMode
+                            required property string priceModeLabel
+                            required property bool priceStateAvailable
                             required property bool longContextEnabled
                             required property bool isEnabled
                             required property bool isDefault
@@ -397,7 +428,7 @@ Rectangle {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: panel.hostWindow.dp(6)
-                                    Text { Layout.fillWidth: true; text: modelRow.name; color: panel.colors.textPrimary; font.pixelSize: panel.hostWindow.dp(10); font.weight: Font.Medium; elide: Text.ElideRight }
+                                    Text { objectName: "modelNameText"; Layout.fillWidth: true; textFormat: Text.PlainText; text: modelRow.name; color: panel.colors.textPrimary; font.pixelSize: panel.hostWindow.dp(10); font.weight: Font.Medium; elide: Text.ElideRight }
                                     // Data-driven: shown for any model whose Backend record has a long-context tier.
                                     Rectangle {
                                         objectName: "longContextTierChip"
@@ -420,7 +451,29 @@ Rectangle {
                             }
 
                             Text { Layout.preferredWidth: panel.hostWindow.dp(66); text: modelRow.contextLabel; color: panel.colors.textSecondary; horizontalAlignment: Text.AlignHCenter; font.pixelSize: panel.hostWindow.dp(9) }
-                            Text { Layout.preferredWidth: panel.hostWindow.dp(130); text: modelRow.inputPrice + " / " + modelRow.outputPrice; color: Number(modelRow.inputPriceMicros) > 0 || Number(modelRow.outputPriceMicros) > 0 ? panel.colors.textSecondary : panel.colors.warning; horizontalAlignment: Text.AlignRight; font.pixelSize: panel.hostWindow.dp(9) }
+                            Text {
+                                objectName: "modelPriceText"
+                                Layout.preferredWidth: panel.hostWindow.dp(130)
+                                // A declared-free model says so (the full label stays reachable when it elides); a state that is not fresh says "unavailable",
+                                // never the old Free; a model whose price is not set (mode unknown, no rate entered) says so instead of showing zeros
+                                // that read as a known price; every other row keeps the numeric text.
+                                readonly property bool declaredFree: modelRow.priceStateAvailable && modelRow.priceMode === "free"
+                                readonly property bool unconfirmed: !modelRow.priceStateAvailable
+                                readonly property bool priceNotSet: modelRow.priceStateAvailable && modelRow.priceMode === "unknown"
+                                readonly property bool showsLabel: declaredFree || unconfirmed || priceNotSet
+                                textFormat: Text.PlainText
+                                text: showsLabel ? modelRow.priceModeLabel : modelRow.inputPrice + " / " + modelRow.outputPrice
+                                color: declaredFree ? panel.colors.success
+                                       : unconfirmed || priceNotSet ? panel.colors.warning
+                                       : Number(modelRow.inputPriceMicros) > 0 || Number(modelRow.outputPriceMicros) > 0 ? panel.colors.textSecondary : panel.colors.warning
+                                horizontalAlignment: Text.AlignRight
+                                elide: Text.ElideRight
+                                font.pixelSize: panel.hostWindow.dp(9)
+                                Accessible.name: showsLabel ? modelRow.priceModeLabel : modelRow.inputPrice + " / " + modelRow.outputPrice
+                                ToolTip.visible: priceHover.hovered && truncated
+                                ToolTip.text: modelRow.priceModeLabel
+                                HoverHandler { id: priceHover }
+                            }
 
                             RowLayout {
                                 Layout.preferredWidth: panel.hostWindow.dp(128)

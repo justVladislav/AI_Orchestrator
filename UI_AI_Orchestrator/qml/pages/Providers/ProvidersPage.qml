@@ -27,14 +27,120 @@ Item {
     property string notificationText: ""
     property var providersSnapshot: []
     property var modelsSnapshot: []
+    // L4-h C1: the immutable readiness of the runtime composition for local agent runs (the catalog controller carries it from the runtime;
+    // production composition: false). Not a health check, not a statement about any model.
+    readonly property bool agentAdmissionAvailable: backend.providerCatalog ? backend.providerCatalog.agentAdmissionAvailable === true : false
     property var profilesSnapshot: []
     property string pendingProviderSelectionId: ""
+    // P2-2: the owner's control of the local request limit (the bridge's localRequestLimits; null for a facade that has none: the panel is then hidden).
+    readonly property var localLimits: backend.localRequestLimits ? backend.localRequestLimits : null
+    // The Backend's READ of the limit of the shown SAVED provider. It is read again on a selection / catalog / limit change; reading never writes.
+    property var localLimitView: null
+    readonly property string localLimitErrorText: localLimits
+        && localLimits.lastError.length > 0
+        && (localLimits.lastErrorProviderId.length === 0 || localLimits.lastErrorProviderId === selectedProviderId)
+        ? localLimits.lastError : ""
 
     readonly property real logicalWidth: width / Math.max(hostWindow.scaleFactor, 0.01)
-    readonly property var selectedProvider: selectedProviderIndex >= 0
-                                            && selectedProviderIndex < providersSnapshot.length
-                                            ? providersSnapshot[selectedProviderIndex]
-                                            : null
+    // The shown provider and its id. They are NOT bindings of (snapshot, index): a catalog reset re-creates every mirror delegate, and a binding
+    // would show, for a moment, the old index inside the new (or a partial) list - a different provider - and tell every listener so. They are
+    // published by updateSelectedProvider() once the snapshot and the index agree (rebuildProvidersSnapshot publishes both together).
+    property var selectedProvider: null
+    property string selectedProviderId: ""
+    property bool selectionPublishing: false
+    function updateSelectedProvider() {
+        if (selectionPublishing)
+            return
+        const provider = selectedProviderIndex >= 0 && selectedProviderIndex < providersSnapshot.length
+                       ? providersSnapshot[selectedProviderIndex] : null
+        selectedProvider = provider
+        selectedProviderId = provider ? provider.providerId : ""
+    }
+    onSelectedProviderIndexChanged: updateSelectedProvider()
+    onProvidersSnapshotChanged: updateSelectedProvider()
+    onSelectedProviderIdChanged: syncSelection()
+    Component.onCompleted: syncSelection()
+
+    // The ONE place that tells the connection controller which provider is shown. selectProvider never cancels or starts a check; an
+    // unchanged id is not sent again. A change of the selection also closes the model list of the earlier provider.
+    function syncSelection() {
+        const connection = backend.providerConnection
+        if (connection && connection.providerId !== selectedProviderId)
+            connection.selectProvider(selectedProviderId)
+        if (modelsBrowser.visible && modelsBrowser.providerId !== selectedProviderId)
+            modelsBrowser.close()
+        // P2-2: the limit panel follows the same selection (a READ of the saved provider; it never writes).
+        refreshLocalLimitView()
+    }
+
+    function refreshLocalLimitView() {
+        const controller = localLimits
+        localLimitView = controller && selectedProviderId.length > 0 ? controller.viewForProvider(selectedProviderId) : null
+    }
+    // The limit view follows the PUBLISHED selection (also when only its saved address changed): one read per published change.
+    Connections {
+        target: page
+        function onSelectedProviderChanged() { page.refreshLocalLimitView() }
+    }
+
+    Connections {
+        target: page.localLimits
+        function onLimitsChanged() { page.refreshLocalLimitView() }
+        function onViewsChanged() { page.refreshLocalLimitView() }
+    }
+
+    // The ONE place that runs the explicit commands of the limit panel: each click is one Backend call, never repeated here. The shown state is
+    // only what the Backend's next read says.
+    function saveLocalLimit(providerId, expectedResourceKey, limitText) {
+        if (!localLimits)
+            return false
+        const saved = localLimits.setLimit(providerId, expectedResourceKey, limitText)
+        showNotification(saved ? qsTr("Local request limit saved") : localLimits.lastError)
+        refreshLocalLimitView()
+        return saved
+    }
+
+    function clearLocalLimit(providerId, expectedResourceKey) {
+        if (!localLimits)
+            return false
+        const cleared = localLimits.clearLimit(providerId, expectedResourceKey)
+        showNotification(cleared ? qsTr("Local request limit removed") : localLimits.lastError)
+        refreshLocalLimitView()
+        return cleared
+    }
+
+    function reloadLocalLimits() {
+        if (!localLimits)
+            return false
+        const reloaded = localLimits.reloadSavedLimits()
+        showNotification(reloaded ? qsTr("Saved limits reloaded") : localLimits.lastError)
+        refreshLocalLimitView()
+        return reloaded
+    }
+
+    // The explicit actions of the connection panel. Each is a command that runs exactly here, exactly once, only from a click.
+    function requestConnectionCheck(providerId) {
+        if (!backend.providerConnection)
+            return
+        backend.providerConnection.checkConnection(providerId)
+        // A notification of the earlier page contract; it requests nothing.
+        providerTestRequested(providerId)
+    }
+
+    function cancelConnectionCheck() {
+        if (backend.providerConnection)
+            backend.providerConnection.cancel()
+    }
+
+    function openProviderModels(providerId) {
+        const index = providerIndex(providerId)
+        modelsBrowser.openFor(providerId, index >= 0 ? providersSnapshot[index].name : "")
+    }
+
+    function openProviderCredential(providerId) {
+        const index = providerIndex(providerId)
+        credentialDialog.openForProvider(providerId, index >= 0 ? providersSnapshot[index].name : "")
+    }
 
     function providerTypeLabel(kind) {
         switch (kind) {
@@ -98,6 +204,33 @@ Item {
         return -1
     }
 
+    // The Backend's ready admission map of a model from the LIVE snapshot, or null when the model is not in it (a model that disappeared, or a
+    // catalog that could not be read, grants nothing: the panel then says "unavailable").
+    function admissionFor(modelId) {
+        const index = modelIndex(modelId)
+        return index >= 0 ? modelsSnapshot[index].agentAdmission : null
+    }
+
+    function storedApiModelIdFor(modelId) {
+        const index = modelIndex(modelId)
+        return index >= 0 ? modelsSnapshot[index].apiModelId : ""
+    }
+
+    // The ONE command of the permission: an explicit click of the panel, one call to the Backend. The shown state is only what the
+    // reloaded snapshot says; nothing is toggled here and nothing is repeated.
+    function setModelAgentAdmission(modelId, granted) {
+        if (!agentAdmissionAvailable) {
+            showNotification(qsTr("Local agent runs are not enabled in this build."))
+            return false
+        }
+        if (backend.providerCatalog.setModelAgentToolAdmission(modelId, granted)) {
+            showNotification(granted ? qsTr("Agent tool permission saved") : qsTr("Agent tool permission cleared"))
+            return true
+        }
+        showNotification(backend.providerCatalog.lastError)
+        return false
+    }
+
     function hasDefaultModel(providerId) {
         return modelsSnapshot.some(function (model) {
             return model.providerId === providerId && model.isDefault
@@ -105,6 +238,17 @@ Item {
     }
 
     function rebuildProvidersSnapshot() {
+        // A catalog reset re-creates every delegate of the mirror one by one (and clears it first): such a partial or empty mirror is not the
+        // catalog, and a list that is built from it would drop the shown provider and select the first one that appears. Only a COMPLETE mirror
+        // (as many delegates as the model has rows) is published; the last delegate / the final count change brings that moment.
+        const providerModel = backend.providerCatalog ? backend.providerCatalog.providers : null
+        let present = 0
+        for (let k = 0; k < providersMirror.count; ++k) {
+            if (providersMirror.itemAt(k))
+                ++present
+        }
+        if (providerModel && present !== providerModel.rowCount())
+            return
         const previousId = pendingProviderSelectionId.length > 0
                 ? pendingProviderSelectionId
                 : (selectedProvider ? selectedProvider.providerId : "")
@@ -127,16 +271,21 @@ Item {
                 isEnabled: provider.providerEnabled,
                 baseUrl: provider.baseUrl,
                 credentialState: provider.credentialConfigured ? "configured" : "missing",
-                lastCheck: qsTr("Not checked"),
+                lastCheck: qsTr("See details"),
                 modelsCount: modelCount,
                 monthlyCost: qsTr("No data"),
                 tokens: qsTr("No data"),
-                description: qsTr("Persisted provider metadata. Connection execution is not enabled yet.")
+                description: qsTr("Persisted provider metadata. A connection check runs only when you start it.")
             })
         }
+        // The list, the index and the shown provider are published TOGETHER: no listener sees the old index inside the new list. A provider that is
+        // really gone falls back to the first one that exists (or to none); a provider that is still there keeps the selection by its ID.
+        selectionPublishing = true
         providersSnapshot = items
         const preserved = providerIndex(previousId)
         selectedProviderIndex = preserved >= 0 ? preserved : (items.length > 0 ? 0 : -1)
+        selectionPublishing = false
+        updateSelectedProvider()
         if (preserved >= 0)
             pendingProviderSelectionId = ""
     }
@@ -179,7 +328,22 @@ Item {
                 longContextCacheReadPriceMicros: Number(mirrorField(model, "longContextCacheReadPriceMicros")),
                 longContextCacheWriteOneHourPriceMicros: Number(mirrorField(model, "longContextCacheWriteOneHourPriceMicros")),
                 isEnabled: model.modelEnabled,
-                isDefault: model.isDefault
+                isDefault: model.isDefault,
+                // L2-2: the Backend's own price projection (mode, fixed label, declared-free flag, freshness). Nothing is recomputed from the rates here.
+                priceMode: model.priceMode,
+                priceModeLabel: model.priceModeLabel,
+                priceDeclaredFree: model.priceDeclaredFree,
+                priceStateAvailable: model.priceStateAvailable,
+                // L4-h C1: the Backend's ready admission map (no token, hash or preimage is ever part of it).
+                agentAdmission: {
+                    available: model.agentToolAdmissionStateAvailable,
+                    state: model.agentToolAdmissionState,
+                    allowed: model.agentToolAdmissionAllowed,
+                    requiresAdmission: model.agentToolAdmissionRequired,
+                    canGrant: model.agentToolAdmissionCanGrant,
+                    canRevoke: model.agentToolAdmissionCanRevoke,
+                    message: model.agentToolAdmissionMessage
+                }
             })
         }
         modelsSnapshot = items
@@ -313,14 +477,35 @@ Item {
         return false
     }
 
-    function addCustomModel(providerId, modelId, name, contextLabel, inputPrice, outputPrice) {
+    // The Max output a caller that does not name one gets (the earlier six-parameter commands below). The create FORM never uses it:
+    // it passes what the user typed to addCustomModelWithMaxOutput.
+    readonly property string compatDefaultMaxOutput: "4096"
+
+    // One reading of a Max output field for Add and Edit: a whole number, rounded like the Edit form always did. A valid value is a
+    // finite number above 0; anything else (empty, text, 0, negative) is refused by the caller.
+    function parseMaxOutputField(text) {
+        return Math.round(Number(text))
+    }
+
+    function addCustomModelWithMaxOutput(providerId, modelId, name, contextLabel, maxOutputTokens, inputPrice, outputPrice) {
+        const maxOutputValue = parseMaxOutputField(maxOutputTokens)
+        if (!Number.isFinite(maxOutputValue) || maxOutputValue <= 0) {
+            showNotification(qsTr("Enter a valid max output token count."))
+            return
+        }
         const created = createModelRecord(
-            providerId, modelId, name, parseTokenCount(contextLabel), 4096,
+            providerId, modelId, name, parseTokenCount(contextLabel), maxOutputValue,
             Math.round(Number(inputPrice) * 1000000),
             Math.round(Number(outputPrice) * 1000000),
             !hasDefaultModel(providerId))
         if (created)
             showNotification(qsTr("Custom model added"))
+    }
+
+    // Stable six-parameter command (kept for tests and external callers): it names no Max output, so it creates with the explicit
+    // compatibility default above.
+    function addCustomModel(providerId, modelId, name, contextLabel, inputPrice, outputPrice) {
+        addCustomModelWithMaxOutput(providerId, modelId, name, contextLabel, compatDefaultMaxOutput, inputPrice, outputPrice)
     }
 
     // A price field is a decimal number of dollars; an empty field is "not entered" (0).
@@ -371,7 +556,10 @@ Item {
                              longContextCacheWriteOneHourPrice)
     }
 
-    function saveModelPricingImpl(
+    // L2-2: validates the typed texts and performs the ONE Backend pricing write (the same rules and the same commands as ever). It touches neither
+    // the dialog nor the notification: the callers decide what the result means. Returns {saved, validation, error}: validation is true when the typed
+    // text was refused here (error is its text); otherwise error is empty and the Backend's own lastError is the reason of a refusal.
+    function writePricing(
             modelId, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
             cacheWriteOneHourPrice,
             longContextEnabled, longContextThreshold, longContextInputPrice,
@@ -390,8 +578,7 @@ Item {
                 || !Number.isFinite(cacheReadValue) || cacheReadValue < 0
                 || (hasCacheDurationPrice
                     && (!Number.isFinite(cacheWriteOneHourValue) || cacheWriteOneHourValue < 0))) {
-            pricingDialog.errorText = qsTr("Enter valid non-negative prices.")
-            return
+            return { saved: false, validation: true, error: qsTr("Enter valid non-negative prices.") }
         }
 
         let saved = false
@@ -417,16 +604,14 @@ Item {
                 longCacheWriteOneHour = hasCacheDurationPrice
                     ? parsePriceField(longContextCacheWriteOneHourPrice) : 0
                 if (!Number.isFinite(threshold)) {
-                    pricingDialog.errorText = qsTr("Enter a whole number of input tokens for the threshold.")
-                    return
+                    return { saved: false, validation: true, error: qsTr("Enter a whole number of input tokens for the threshold.") }
                 }
                 if (!Number.isFinite(longInput) || longInput < 0
                         || !Number.isFinite(longOutput) || longOutput < 0
                         || !Number.isFinite(longCacheWrite) || longCacheWrite < 0
                         || !Number.isFinite(longCacheRead) || longCacheRead < 0
                         || !Number.isFinite(longCacheWriteOneHour) || longCacheWriteOneHour < 0) {
-                    pricingDialog.errorText = qsTr("Enter valid non-negative prices.")
-                    return
+                    return { saved: false, validation: true, error: qsTr("Enter valid non-negative prices.") }
                 }
             }
             if (!hasCacheDurationPrice) {
@@ -455,18 +640,157 @@ Item {
                             Math.round(longCacheWriteOneHour * 1000000))
             }
         }
-        if (saved) {
+        return { saved: saved, validation: false, error: "" }
+    }
+
+    function saveModelPricingImpl(
+            modelId, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
+            cacheWriteOneHourPrice,
+            longContextEnabled, longContextThreshold, longContextInputPrice,
+            longContextOutputPrice, longContextCacheWritePrice,
+            longContextCacheReadPrice, longContextCacheWriteOneHourPrice) {
+        const result = writePricing(
+                    modelId, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
+                    cacheWriteOneHourPrice,
+                    longContextEnabled, longContextThreshold, longContextInputPrice,
+                    longContextOutputPrice, longContextCacheWritePrice,
+                    longContextCacheReadPrice, longContextCacheWriteOneHourPrice)
+        if (result.saved) {
             pricingDialog.accept()
             showNotification(qsTr("Model pricing updated"))
+        } else if (result.validation) {
+            pricingDialog.errorText = result.error
         } else {
             pricingDialog.errorText = backend.providerCatalog.lastError
         }
     }
 
+    // L2-2: the saved price state of a model from the LIVE snapshot (never a copy taken when the form opened), or null when the model is not in it.
+    function priceStateFor(modelId) {
+        const index = modelIndex(modelId)
+        if (index < 0)
+            return null
+        const entry = modelsSnapshot[index]
+        return {
+            mode: entry.priceMode,
+            label: entry.priceModeLabel,
+            free: entry.priceDeclaredFree === true,
+            available: entry.priceStateAvailable === true
+        }
+    }
+
+    // The explicit reload of the saved state after a failed or unconfirmed read. It only reads: it never writes and never repeats a save.
+    function reloadPriceState() {
+        backend.providerCatalog.refresh()
+        pricingDialog.errorText = backend.providerCatalog.lastError
+    }
+
+    // The format checks of the FULL pricing form only (the Backend's rules stay the Backend's). Used before the Free -> rates sequence, so a typo never
+    // removes the declaration. Returns the text of the first problem, or an empty string.
+    function pricingFormProblem(inputPrice, outputPrice, cacheWritePrice, cacheReadPrice, cacheWriteOneHourPrice,
+                                longContextEnabled, longContextThreshold, longContextInputPrice, longContextOutputPrice,
+                                longContextCacheWritePrice, longContextCacheReadPrice, longContextCacheWriteOneHourPrice) {
+        const flat = [inputPrice, outputPrice, cacheWritePrice, cacheReadPrice, cacheWriteOneHourPrice]
+        for (let i = 0; i < flat.length; ++i) {
+            const value = parsePriceField(flat[i])
+            if (!Number.isFinite(value) || value < 0)
+                return qsTr("Enter valid non-negative prices.")
+        }
+        if (longContextEnabled) {
+            if (!Number.isFinite(parseThresholdField(longContextThreshold)))
+                return qsTr("Enter a whole number of input tokens for the threshold.")
+            const tier = [longContextInputPrice, longContextOutputPrice, longContextCacheWritePrice,
+                          longContextCacheReadPrice, longContextCacheWriteOneHourPrice]
+            for (let i = 0; i < tier.length; ++i) {
+                const value = parsePriceField(tier[i])
+                if (!Number.isFinite(value) || value < 0)
+                    return qsTr("Enter valid non-negative prices.")
+            }
+        }
+        return ""
+    }
+
+    // L2-2: the ONE executor of the user's pricing operation (the dialog only emits the intent). The saved state is read from the LIVE snapshot at the
+    // moment of Save; an unconfirmed state stops everything before any write. Exactly these Backend call sequences exist:
+    //   rates, saved not free     one pricing write                          (the unchanged legacy path)
+    //   Free, saved not free      pricing write with ten zeros, then, only if it succeeded, setModelPriceDeclaration(id, true)
+    //   Free, saved Free          one pricing write with ten zeros           (the declaration is neither removed nor written again)
+    //   rates, saved Free         setModelPriceDeclaration(id, false), then, only if it succeeded, the pricing write
+    // A failed step stops the sequence: nothing is rolled back, repeated or retried, the form stays open with what the owner typed, and the message
+    // says which step stood and what the Backend answered. The next Save reads the saved state again.
+    function savePriceOperation(
+            modelId, declareFree, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
+            cacheWriteOneHourPrice,
+            longContextEnabled, longContextThreshold, longContextInputPrice,
+            longContextOutputPrice, longContextCacheWritePrice,
+            longContextCacheReadPrice, longContextCacheWriteOneHourPrice) {
+        const state = priceStateFor(modelId)
+        if (state === null) {
+            pricingDialog.errorText = qsTr("This model is no longer in the catalog. Close the form and reload.")
+            return
+        }
+        if (!state.available) {
+            pricingDialog.errorText = qsTr("The saved price state could not be confirmed. Reload it before saving.")
+            return
+        }
+
+        if (!declareFree && !state.free) {
+            page.saveModelPricingWithCacheDuration(
+                        modelId, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
+                        cacheWriteOneHourPrice,
+                        longContextEnabled, longContextThreshold, longContextInputPrice,
+                        longContextOutputPrice, longContextCacheWritePrice,
+                        longContextCacheReadPrice, longContextCacheWriteOneHourPrice)
+            return
+        }
+
+        if (declareFree) {
+            const zero = "0"
+            const first = writePricing(modelId, zero, zero, zero, zero, zero,
+                                       longContextEnabled, longContextThreshold, zero, zero, zero, zero, zero)
+            if (!first.saved) {
+                pricingDialog.errorText = qsTr("The Free declaration was not changed. ")
+                        + (first.validation ? first.error : backend.providerCatalog.lastError)
+                return
+            }
+            if (!state.free && !backend.providerCatalog.setModelPriceDeclaration(modelId, true)) {
+                pricingDialog.errorText = qsTr("Zero rates were saved, but Free is not confirmed. ")
+                        + backend.providerCatalog.lastError
+                return
+            }
+            pricingDialog.accept()
+            showNotification(state.free ? qsTr("Model pricing updated") : qsTr("Free (declared by you) saved"))
+            return
+        }
+
+        const problem = pricingFormProblem(inputPrice, outputPrice, cacheWritePrice, cacheReadPrice, cacheWriteOneHourPrice,
+                                           longContextEnabled, longContextThreshold, longContextInputPrice, longContextOutputPrice,
+                                           longContextCacheWritePrice, longContextCacheReadPrice, longContextCacheWriteOneHourPrice)
+        if (problem.length > 0) {
+            pricingDialog.errorText = problem
+            return
+        }
+        if (!backend.providerCatalog.setModelPriceDeclaration(modelId, false)) {
+            pricingDialog.errorText = qsTr("Switching to rates stopped at the first step. ") + backend.providerCatalog.lastError
+            return
+        }
+        const second = writePricing(modelId, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
+                                    cacheWriteOneHourPrice, longContextEnabled, longContextThreshold, longContextInputPrice,
+                                    longContextOutputPrice, longContextCacheWritePrice, longContextCacheReadPrice,
+                                    longContextCacheWriteOneHourPrice)
+        if (!second.saved) {
+            pricingDialog.errorText = qsTr("Free declaration removed. ")
+                    + (second.validation ? second.error : backend.providerCatalog.lastError)
+            return
+        }
+        pricingDialog.accept()
+        showNotification(qsTr("Rates saved; the Free declaration was removed"))
+    }
+
     function saveModelEdit(modelId, apiModelId, name, contextLabel, maxOutputTokens, inputPrice, outputPrice) {
         const inputValue = Number(String(inputPrice).replace(",", "."))
         const outputValue = Number(String(outputPrice).replace(",", "."))
-        const maxOutputValue = Math.round(Number(maxOutputTokens))
+        const maxOutputValue = parseMaxOutputField(maxOutputTokens)
         if (apiModelId.trim().length === 0 || name.trim().length === 0) {
             showNotification(qsTr("Model ID and display name cannot be empty."))
             return
@@ -625,6 +949,28 @@ Item {
             required property var cacheReadPriceMicros
             required property var cacheWriteOneHourPriceMicros
             required property bool longContextEnabled
+            // L4-h C1: the permission roles; a change of any of them (a failed reload marks them unavailable without a model reset) rebuilds the snapshot.
+            required property string agentToolAdmissionState
+            required property bool agentToolAdmissionAllowed
+            required property bool agentToolAdmissionRequired
+            required property bool agentToolAdmissionCanGrant
+            required property bool agentToolAdmissionCanRevoke
+            required property string agentToolAdmissionMessage
+            required property bool agentToolAdmissionStateAvailable
+            // L2-2: the price roles; a failed reload marks them unavailable without a model reset, so a change of any of them rebuilds the snapshot.
+            required property string priceMode
+            required property string priceModeLabel
+            required property bool priceDeclaredFree
+            required property bool priceStateAvailable
+            onPriceModeChanged: page.rebuildModelsSnapshot()
+            onPriceModeLabelChanged: page.rebuildModelsSnapshot()
+            onPriceDeclaredFreeChanged: page.rebuildModelsSnapshot()
+            onPriceStateAvailableChanged: page.rebuildModelsSnapshot()
+            onAgentToolAdmissionStateChanged: page.rebuildModelsSnapshot()
+            onAgentToolAdmissionCanGrantChanged: page.rebuildModelsSnapshot()
+            onAgentToolAdmissionCanRevokeChanged: page.rebuildModelsSnapshot()
+            onAgentToolAdmissionMessageChanged: page.rebuildModelsSnapshot()
+            onAgentToolAdmissionStateAvailableChanged: page.rebuildModelsSnapshot()
             required property var longContextThresholdInputTokens
             required property var longContextInputPriceMicros
             required property var longContextOutputPriceMicros
@@ -718,11 +1064,15 @@ Item {
                     colors: page.colors
                     providerData: page.selectedProvider
                     modelsModel: page.modelsSnapshot
+                    connection: page.backend.providerConnection
+                    providersModel: page.providersSnapshot
+                    localLimitView: page.localLimitView
+                    localLimitError: page.localLimitErrorText
                     onEditRequested: providerDialog.openForEdit(page.selectedProvider)
-                    onTestRequested: providerId => {
-                        page.providerTestRequested(providerId)
-                        page.showNotification(qsTr("Connection test requested"))
-                    }
+                    onConnectionCheckRequested: providerId => page.requestConnectionCheck(providerId)
+                    onConnectionCancelRequested: page.cancelConnectionCheck()
+                    onConnectionModelsRequested: providerId => page.openProviderModels(providerId)
+                    onConnectionSetKeyRequested: providerId => page.openProviderCredential(providerId)
                     onRemoveRequested: removeProviderDialog.open()
                     onProviderEnabledChangeRequested: (providerId, enabled) => page.setProviderEnabled(providerId, enabled)
                     onAddCatalogModelsRequested: (providerId, providerKind, providerName) =>
@@ -736,6 +1086,10 @@ Item {
                     onConfigureCredentialRequested: (providerId, providerName) =>
                         credentialDialog.openForProvider(providerId, providerName)
                     onRemoveCredentialRequested: providerId => page.removeCredential(providerId)
+                    onLocalLimitSaveRequested: (providerId, expectedResourceKey, limitText) =>
+                        page.saveLocalLimit(providerId, expectedResourceKey, limitText)
+                    onLocalLimitClearRequested: (providerId, expectedResourceKey) => page.clearLocalLimit(providerId, expectedResourceKey)
+                    onLocalLimitReloadRequested: page.reloadLocalLimits()
                 }
             }
 
@@ -768,14 +1122,24 @@ Item {
         id: providerDialog
         hostWindow: page.hostWindow
         colors: page.colors
+        advisor: page.backend.providerAddress
         onProviderAccepted: (editMode, providerId, name, providerType, baseUrl, credential) => page.saveProvider(editMode, providerId, name, providerType, baseUrl, credential)
     }
 
     ModelFormDialog {
         id: modelDialog
+        objectName: "modelFormDialog"
         hostWindow: page.hostWindow
         colors: page.colors
-        onModelAccepted: (providerId, modelId, name, contextLabel, inputPrice, outputPrice) => page.addCustomModel(providerId, modelId, name, contextLabel, inputPrice, outputPrice)
+        // L4-h C1: the permission of the model being edited, read from the LIVE snapshot (not copied when the form opened), so a reload, a
+        // failed read or another model changing underneath is seen; a created / imported model has none until it is saved and reopened.
+        admission: modelDialog.editMode ? page.admissionFor(modelDialog.editingModelId) : null
+        storedApiModelId: modelDialog.editMode ? page.storedApiModelIdFor(modelDialog.editingModelId) : ""
+        agentAdmissionAvailable: page.agentAdmissionAvailable
+        onAgentAdmissionGrantRequested: modelId => page.setModelAgentAdmission(modelId, true)
+        onAgentAdmissionRevokeRequested: modelId => page.setModelAgentAdmission(modelId, false)
+        onModelAccepted: (providerId, modelId, name, contextLabel, maxOutputTokens, inputPrice, outputPrice) =>
+            page.addCustomModelWithMaxOutput(providerId, modelId, name, contextLabel, maxOutputTokens, inputPrice, outputPrice)
         onModelEditAccepted: (modelId, apiModelId, name, contextLabel, maxOutputTokens, inputPrice, outputPrice) =>
             page.saveModelEdit(modelId, apiModelId, name, contextLabel, maxOutputTokens, inputPrice, outputPrice)
     }
@@ -785,13 +1149,27 @@ Item {
         objectName: "pricingDialog"
         hostWindow: page.hostWindow
         colors: page.colors
-        onPricingAccepted: (modelId, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
+        // L2-2: the SAVED state of the pinned model, read from the live snapshot (a model that left the catalog is "unavailable", never another one).
+        stateAvailable: {
+            const state = page.priceStateFor(pricingDialog.modelId)
+            return state !== null && state.available
+        }
+        storedFree: {
+            const state = page.priceStateFor(pricingDialog.modelId)
+            return state !== null && state.available && state.free
+        }
+        storedModeLabel: {
+            const state = page.priceStateFor(pricingDialog.modelId)
+            return state !== null ? state.label : ""
+        }
+        onRefreshRequested: page.reloadPriceState()
+        onPricingAccepted: (modelId, declareFree, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
                             cacheWriteOneHourPrice,
                             longContextEnabled, longContextThreshold, longContextInputPrice,
                             longContextOutputPrice, longContextCacheWritePrice,
                             longContextCacheReadPrice, longContextCacheWriteOneHourPrice) =>
-            page.saveModelPricingWithCacheDuration(
-                    modelId, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
+            page.savePriceOperation(
+                    modelId, declareFree, inputPrice, outputPrice, cacheWritePrice, cacheReadPrice,
                     cacheWriteOneHourPrice,
                     longContextEnabled, longContextThreshold, longContextInputPrice,
                     longContextOutputPrice, longContextCacheWritePrice,
@@ -820,6 +1198,14 @@ Item {
         hostWindow: page.hostWindow
         colors: page.colors
         onCredentialAccepted: (providerId, secret) => page.saveCredential(providerId, secret)
+    }
+
+    // L1-6e: the read-only list of the models a check found; the page only owns the popup.
+    ProviderModelsBrowser {
+        id: modelsBrowser
+        hostWindow: page.hostWindow
+        colors: page.colors
+        browser: page.backend.providerModels
     }
 
     Dialog {

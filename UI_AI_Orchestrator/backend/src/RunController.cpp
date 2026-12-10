@@ -4,6 +4,8 @@
 #include <ai/application/verification/ManifestVerificationManualHandoffTypes.hpp>
 #include <ai/application/workspace/RecordedWorkspaceExclusions.hpp>
 #include <ai/application/workspace/WorkspaceBaselineProvenance.hpp>
+#include <ai/ui/ModelAgentAdmissionProjection.hpp>
+#include <ai/ui/ModelContextDeclarationProjection.hpp>
 #include <ai/ui/ProviderBudgetVariant.hpp>
 #include <ai/ui/RunContractVariant.hpp>
 
@@ -212,6 +214,20 @@ QVariantMap conversionMemberMap(
     };
 }
 
+// L4-h C1: the admission fields of one model choice (the names of the ModelListModel roles) and the composition readiness. The values come
+// from the pure projection; nothing here evaluates a token or an address.
+void appendAdmission(QVariantMap& choice, const ai::ui::model_agent_admission::Projection& admission, bool agentAdmissionAvailable)
+{
+    choice.insert(QStringLiteral("agentToolAdmissionState"), admission.state);
+    choice.insert(QStringLiteral("agentToolAdmissionAllowed"), admission.allowed);
+    choice.insert(QStringLiteral("agentToolAdmissionRequired"), admission.requiresAdmission);
+    choice.insert(QStringLiteral("agentToolAdmissionCanGrant"), admission.canGrant);
+    choice.insert(QStringLiteral("agentToolAdmissionCanRevoke"), admission.canRevoke);
+    choice.insert(QStringLiteral("agentToolAdmissionMessage"), admission.message);
+    choice.insert(QStringLiteral("agentToolAdmissionStateAvailable"), admission.available);
+    choice.insert(QStringLiteral("agentAdmissionAvailable"), agentAdmissionAvailable);
+}
+
 } // namespace
 
 RunController::RunController(
@@ -220,11 +236,23 @@ RunController::RunController(
     ai::application::ProviderCatalogService& providerCatalogService,
     ai::application::ManifestVerificationManualHandoffReadModelService& manualHandoffReadModel,
     QObject* parent)
+    : RunController(service, artifactService, providerCatalogService, manualHandoffReadModel, false, parent)
+{
+}
+
+RunController::RunController(
+    ai::application::OrchestrationService& service,
+    ai::application::ArtifactService& artifactService,
+    ai::application::ProviderCatalogService& providerCatalogService,
+    ai::application::ManifestVerificationManualHandoffReadModelService& manualHandoffReadModel,
+    bool agentAdmissionAvailable,
+    QObject* parent)
     : QObject(parent)
     , service_(service)
     , artifactService_(artifactService)
     , providerCatalogService_(providerCatalogService)
     , manualHandoffReadModel_(manualHandoffReadModel)
+    , agentAdmissionAvailable_(agentAdmissionAvailable)
     , model_(this)
     , stageModel_(this)
     , artifactModel_(this)
@@ -394,6 +422,20 @@ void RunController::finishCatalogLoad()
     CatalogLoadOutcome outcome = catalogWatcher_.future().takeResult();
     if (outcome.error.has_value()) {
         reportError(*outcome.error);
+        // The older choices may stay as the existing contract has it, but their permission state was not re-read: an old "admitted" must not
+        // look fresh.
+        QVariantList stale = agentChoices_;
+        for (QVariant& entry : stale) {
+            QVariantMap choice = entry.toMap();
+            appendAdmission(choice, ai::ui::model_agent_admission::unavailable(), agentAdmissionAvailable_);
+            // L5-1: the configured context settings were not re-read either: an old "declared" must not look fresh
+            ai::ui::model_context_declaration::markUnavailable(choice);
+            entry = choice;
+        }
+        if (agentChoices_ != stale) {
+            agentChoices_ = std::move(stale);
+            emit agentChoicesChanged();
+        }
     } else {
         QVariantList choices;
         for (const auto& model : *outcome.models) {
@@ -411,6 +453,13 @@ void RunController::finishCatalogLoad()
             choice.insert(QStringLiteral("label"), QStringLiteral("%1 · %2")
                 .arg(QString::fromStdString(provider->name),
                      QString::fromStdString(model.displayName)));
+            // L4-h C1: the stored permission of THIS model, projected from the provider and model just read (the same pure projection the
+            // model list uses). Purely informational: the Backend re-reads the permission when a Run really starts. Nothing here hides a
+            // local model or turns "allowed" into "the Run can start".
+            const auto admission = ai::ui::model_agent_admission::project(&*provider, model);
+            appendAdmission(choice, admission, agentAdmissionAvailable_);
+            // L5-1: the context settings the catalog holds for THIS model (information only; nothing here blocks a Run or changes a budget)
+            ai::ui::model_context_declaration::appendTo(choice, ai::ui::model_context_declaration::project(&*provider, model));
             choices.push_back(std::move(choice));
         }
         if (agentChoices_ != choices) {

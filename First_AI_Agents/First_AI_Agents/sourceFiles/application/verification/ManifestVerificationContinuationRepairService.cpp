@@ -3,6 +3,7 @@
 #include "ai/application/planning/IOutcomeBriefTrigger.hpp"
 
 #include "ai/application/artifacts/ArtifactService.hpp"
+#include "ai/application/catalog/AgentToolAdmission.hpp"
 #include "ai/application/execution/ExecutionAcceptanceContract.hpp"
 #include "ai/application/execution/ExecutionManifestExecutionCapacity.hpp"
 #include "ai/application/verification/ManifestMandatoryVerificationPolicy.hpp"
@@ -367,7 +368,7 @@ ManifestVerificationContinuationRepairService::repair(
     if (frozenRepairManifest.value().routing.has_value()) {
         auto resolved = buildManifestRunRoutingContext(
             *frozenRepairManifest.value().routing, childRun.assignmentSnapshot,
-            providers_, models_, childRun.providerBudget.maxOutputTokens);
+            providers_, models_, childRun.providerBudget.maxOutputTokens, requireAgentToolAdmission_);
         if (!resolved.success()) {
             static_cast<void>(finishChildRun(childRunId, RunStatus::Failed,
                 "verification_continuation.repair_assignment_invalid: ["
@@ -406,6 +407,16 @@ ManifestVerificationContinuationRepairService::repair(
         }
         provider = *foundProvider.value();
         model = *foundModel.value();
+        // L4-h A2: the legacy branch has no routing record to build, so its one inherited assignment is checked here with the same pure policy,
+        // before any executor, session or accounting exists.
+        if (requireAgentToolAdmission_) {
+            const auto decision = evaluateAgentToolAdmission(provider, model);
+            if (!decision.allowed) {
+                static_cast<void>(finishChildRun(childRunId, RunStatus::Failed,
+                    "verification_continuation.repair_assignment_invalid: [" + decision.code + "] " + decision.message));
+                return fail<ManifestVerificationContinuationRepairOutcome>(decision.code, decision.message);
+            }
+        }
     }
 
     auto providerBudgetGuard = std::make_shared<ProviderSessionBudgetGuard>(

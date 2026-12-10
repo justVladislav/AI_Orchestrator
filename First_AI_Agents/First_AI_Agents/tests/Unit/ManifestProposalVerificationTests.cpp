@@ -993,6 +993,61 @@ void testInvalidProfileArgumentsAreNotVerifiableNotHardFailure()
     require(ManifestProposalOverlay::cleanup(overlay.value()).success(), "Cleanup failed");
 }
 
+// L6-F1 (R1/R5/R6 controls of the typed layer): an inspect_paths requirement proves that the required output EXISTS in the candidate and nothing about
+// what it holds - the premise of the report sentence "Path existence only; file contents were not checked." Two candidates with different bytes for the
+// same path (a whole tool envelope versus the exact text) give the same typed check result; a missing output is still Failed with its diagnostic; and a
+// verification that declares no command-backed check keeps its typed buildLintTestStatus (the report only DISPLAYS it differently). If a future
+// change gives inspect_paths a content comparison, this test fails and the report wording must be revisited with it.
+void testInspectPathsChecksOnlyExistenceNotContent()
+{
+    const std::string seed = "SEED-LABEL\n";
+    const std::string envelope = R"({"content":"SEED-LABEL\n","encoding":"utf-8","relativePath":"seed.txt","sizeBytes":11,"truncated":false})";
+    require(envelope != seed && envelope.size() > seed.size(), "The two candidate contents must really differ");
+
+    const auto verifyCandidate = [](const std::string& content, const std::string& requiredOutput) {
+        Fixture fixture;
+        fixture.add("p1", {change("a", FileChangeOperation::Create, "result.txt", content)});
+        auto overlay = ManifestProposalOverlay::build(overlayRequest(fixture, {"p1"}), fixture.service);
+        require(overlay.success(), "Inspect fixture overlay failed");
+        ExecutionAcceptanceRequirement requirement;
+        requirement.id = "R1";
+        requirement.description = "the required output exists";
+        requirement.requiredOutputs = {requiredOutput};
+        requirement.verificationKind = ExecutionVerificationKind::InspectPaths;
+        ManifestProposalSetVerifierRequest request {overlay.value(), {taskWithRequirement(requirement)}};
+        FakeCommandRunner runner;
+        auto verification = ManifestProposalSetVerifier::verify(request, fixture.service, runner, {});
+        require(verification.success(), "An inspect_paths verification must not hard-fail");
+        require(runner.calls == 0, "inspect_paths runs no command");
+        require(ManifestProposalOverlay::cleanup(overlay.value()).success(), "Cleanup failed");
+        return verification.value();
+    };
+
+    const auto exact = verifyCandidate(seed, "result.txt");
+    const auto wrapped = verifyCandidate(envelope, "result.txt");
+    for (const auto* verification : {&exact, &wrapped}) {
+        require(verification->checks.size() == 1 && verification->checks[0].kind == ExecutionVerificationKind::InspectPaths
+                && verification->checks[0].status == ExecutionVerificationStatus::Passed
+                && verification->acceptanceStatus == ExecutionVerificationStatus::Passed && requiredAcceptancePassed(*verification),
+            "An existing required output passes inspect_paths whatever it contains");
+        require(verification->buildLintTestStatus == ExecutionVerificationStatus::Passed,
+            "The typed build/lint/test aggregate of a verification without command checks is unchanged (only the report displays it as not_run)");
+    }
+    require(exact.checks[0].status == wrapped.checks[0].status && exact.checks[0].commandIdentity == wrapped.checks[0].commandIdentity
+            && exact.checks[0].boundedOutputHash == wrapped.checks[0].boundedOutputHash && exact.checks[0].exitCode == wrapped.checks[0].exitCode
+            && exact.criteria.size() == wrapped.criteria.size() && exact.criteria[0].status == wrapped.criteria[0].status,
+        "Different bytes at the same path must give one and the same typed inspect_paths result");
+
+    const auto missing = verifyCandidate(seed, "absent.txt");
+    require(missing.checks.size() == 1 && missing.checks[0].status == ExecutionVerificationStatus::Failed
+            && missing.acceptanceStatus == ExecutionVerificationStatus::Failed && !requiredAcceptancePassed(missing),
+        "A required output that is not in the candidate stays a typed Failed");
+    require(std::any_of(missing.checks[0].diagnostics.begin(), missing.checks[0].diagnostics.end(), [](const ManifestVerificationDiagnostic& diagnostic) {
+                return diagnostic.code == "verification.required_output_missing";
+            }),
+        "The missing-output diagnostic must still be recorded on the failed check");
+}
+
 void testVerificationPreflightRejectsMissingAndUnknownPresets()
 {
     TempDir workspace;
@@ -3602,6 +3657,7 @@ int main()
         testCorrectedFixturePassesAndMissingToolIsNotVerifiable();
         testFailedFreshConfigureSkipsLintAndSanitizesDiagnostic();
         testInvalidProfileArgumentsAreNotVerifiableNotHardFailure();
+        testInspectPathsChecksOnlyExistenceNotContent();
         testVerificationPreflightRejectsMissingAndUnknownPresets();
         testVerificationPreflightRequiresCleanConfigureForQmlLint();
         testVerificationPreflightAcceptsAvailableProfiles();

@@ -3,6 +3,9 @@
 #include "ai/http/HttpRetryPolicy.hpp"
 #include "ai/http/HttpTimeout.hpp"
 
+#include "detail/CurlConnectPolicy.hpp"
+#include "detail/CurlResponseReceiver.hpp"
+
 #include <curl/curl.h>
 
 #include <array>
@@ -126,24 +129,6 @@ std::string toLower(std::string_view value)
     return result;
 }
 
-std::string trim(std::string value)
-{
-    while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' ' || value.back() == '\t')) {
-        value.pop_back();
-    }
-
-    std::size_t start = 0;
-    while (start < value.size() && (value[start] == ' ' || value[start] == '\t')) {
-        ++start;
-    }
-
-    if (start > 0) {
-        value.erase(0, start);
-    }
-
-    return value;
-}
-
 std::string extractHost(std::string_view endpoint)
 {
     const std::size_t schemeEnd = endpoint.find("://");
@@ -215,14 +200,36 @@ long toCurlMilliseconds(std::chrono::milliseconds timeout, std::string_view time
     return static_cast<long>(timeout.count());
 }
 
-HttpResponse makeTransportError(std::string message)
+HttpResponse makeTransportError(std::string message, TransportFailure failure = TransportFailure::Other)
 {
-    return HttpResponse {
+    HttpResponse response {
         0,
         {},
         {},
         std::move(message)
     };
+    response.transportFailure = failure;
+    return response;
+}
+
+// A mandatory receive callback/state option could not be installed: the request is not performed, and there is no
+// fallback to an uncontrolled receive. Same cause as a failed guard step, so the same typed reason.
+HttpResponse makeReceiveSetupRefusal(detail::ReceiveSetupStep failedStep)
+{
+    return makeTransportError(
+        std::string {"transport refused: could not install the "} + detail::receiveSetupStepName(failedStep)
+            + "; request not sent",
+        TransportFailure::RefusedByPolicy);
+}
+
+// A mandatory restriction (connect guard / proxy switch) could not be installed. Nothing was sent and libcurl was
+// never asked to perform, so there is no native code to report. The text names the step, never a request value.
+HttpResponse makeSetupRefusal(detail::SetupStep failedStep)
+{
+    return makeTransportError(
+        std::string {"transport refused by connect policy: could not install the "}
+            + detail::setupStepName(failedStep) + "; request not sent",
+        TransportFailure::RefusedByPolicy);
 }
 
 std::string secondsText(std::chrono::milliseconds timeout)
@@ -265,43 +272,6 @@ std::string curlErrorMessage(
     }
 
     return message.str();
-}
-
-size_t writeBodyCallback(char* contents, size_t size, size_t nmemb, void* userData)
-{
-    // libcurl streams response bytes through this callback; providers receive
-    // the complete UTF-8 body later and parse it according to their own schema.
-    const size_t totalSize = size * nmemb;
-    auto* body = static_cast<std::string*>(userData);
-    body->append(contents, totalSize);
-    return totalSize;
-}
-
-size_t writeHeaderCallback(char* buffer, size_t size, size_t nitems, void* userData)
-{
-    // Headers are captured for diagnostics and future provider-specific needs.
-    // Authentication request headers are never copied into HttpResponse.
-    const size_t totalSize = size * nitems;
-    std::string line(buffer, totalSize);
-    line = trim(std::move(line));
-
-    if (line.empty() || line.starts_with("HTTP/")) {
-        return totalSize;
-    }
-
-    const std::size_t separator = line.find(':');
-    if (separator == std::string::npos) {
-        return totalSize;
-    }
-
-    auto* headers = static_cast<std::unordered_map<std::string, std::string>*>(userData);
-    const std::string name = trim(line.substr(0, separator));
-    const std::string value = trim(line.substr(separator + 1));
-    if (!name.empty()) {
-        (*headers)[name] = value;
-    }
-
-    return totalSize;
 }
 
 int transferProgressCallback(
@@ -354,6 +324,13 @@ HttpResponse performRequest(const HttpRequest& request)
         return makeTransportError(std::string {"curl_global_init failed: "} + curl_easy_strerror(global.code()));
     }
 
+    // Declared BEFORE the handle so they outlive it: the close-socket callback may still run, with this state as its
+    // data, while curl_easy_cleanup tears the handle down; the resolve list likewise stays valid for the handle.
+    detail::ConnectGuardState guardState;
+    CurlHeaderList resolveList;
+    // One receive state per attempt: nothing (body, headers, own stop cause) is shared between retries.
+    detail::ResponseReceiver receiver(request.maxResponseBytes);
+
     CurlHandle curl;
     if (curl.get() == nullptr) {
         return makeTransportError("curl_easy_init failed");
@@ -364,8 +341,6 @@ HttpResponse performRequest(const HttpRequest& request)
         return makeTransportError("Failed to allocate curl request headers");
     }
 
-    std::string responseBody;
-    std::unordered_map<std::string, std::string> responseHeaders;
     std::array<char, CURL_ERROR_SIZE> errorBuffer {};
 
     const std::string method = request.method.empty() ? "GET" : request.method;
@@ -388,13 +363,38 @@ HttpResponse performRequest(const HttpRequest& request)
         return makeTransportError(ex.what());
     }
 
+    // Mandatory restrictions come first and are fail-closed: if one cannot be installed the request ends here, before
+    // libcurl is asked to perform, with no fallback to an unrestricted transfer. LoopbackOnly also forces the proxy
+    // off, whatever useEnvironmentProxy says: through a proxy the connected peer would no longer be the checked one.
+    const bool loopbackOnly = request.connectPolicy == ConnectPolicy::LoopbackOnly;
+    if (loopbackOnly) {
+        if (const auto failedStep = detail::installLoopbackGuard(curl.get(), guardState)) {
+            return makeSetupRefusal(*failedStep);
+        }
+    }
+    if (loopbackOnly || !request.useEnvironmentProxy) {
+        if (const auto failedStep = detail::disableEnvironmentProxy(curl.get())) {
+            return makeSetupRefusal(*failedStep);
+        }
+    }
+
+    // Test seam only (private header): pin the name resolution so a test can reach the guard with an address the
+    // string filters would never produce. It never replaces the guard above.
+    if (const auto resolveEntry = detail::currentResolveEntry()) {
+        if (!resolveList.append(*resolveEntry)
+            || curl_easy_setopt(curl.get(), CURLOPT_RESOLVE, resolveList.get()) != CURLE_OK) {
+            return makeTransportError("Failed to install the test resolve override");
+        }
+    }
+
+    // Response receiving is installed fail-closed too: the body limit and the safe callbacks are not optional.
+    if (const auto failedReceiveStep = receiver.install(curl.get())) {
+        return makeReceiveSetupRefusal(*failedReceiveStep);
+    }
+
     curl_easy_setopt(curl.get(), CURLOPT_URL, request.url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, method.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, curlHeaders.get());
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeBodyCallback);
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &responseBody);
-    curl_easy_setopt(curl.get(), CURLOPT_HEADERFUNCTION, writeHeaderCallback);
-    curl_easy_setopt(curl.get(), CURLOPT_HEADERDATA, &responseHeaders);
     curl_easy_setopt(curl.get(), CURLOPT_ERRORBUFFER, errorBuffer.data());
     // The connect timeout covers only connection establishment. The total
     // timeout covers the entire non-streaming request, including model work.
@@ -420,9 +420,49 @@ HttpResponse performRequest(const HttpRequest& request)
         curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(request.body.size()));
     }
 
+    detail::notePerformCall();
     const CURLcode code = curl_easy_perform(curl.get());
-    if (code != CURLE_OK) {
-        return makeTransportError(curlErrorMessage(code, errorBuffer, connectTimeout, totalTimeout));
+
+    const int allowedOpens = guardState.allowedOpens.load();
+    const int blockedOpens = guardState.blockedOpens.load();
+
+    // The receiver's own first cause outranks the libcurl code: WRITE_ERROR (23) also covers failures that are not ours,
+    // so "too large" is never inferred from the code, only from the latch set before the abort.
+    const detail::ReceiveStop ownStop = receiver.stop();
+
+    if (code != CURLE_OK || ownStop != detail::ReceiveStop::None) {
+        HttpResponse failed = makeTransportError(
+            curlErrorMessage(code, errorBuffer, connectTimeout, totalTimeout),
+            detail::classifyCurlCode(static_cast<int>(code)));
+        if (ownStop == detail::ReceiveStop::ResponseLimit) {
+            failed.transportFailure = TransportFailure::ResponseTooLarge;
+            failed.errorMessage = "response body exceeded the configured limit of "
+                + std::to_string(receiver.limit().value_or(0)) + " bytes; transfer aborted";
+        } else if (ownStop == detail::ReceiveStop::CallbackFailure) {
+            failed.transportFailure = TransportFailure::CallbackFailed;
+            failed.errorMessage = std::string {"response receive failed during "}
+                + detail::receiveStageText(receiver.stage()) + "; transfer aborted";
+        } else if (loopbackOnly && code == CURLE_COULDNT_CONNECT && blockedOpens > 0 && allowedOpens == 0) {
+            // libcurl reports a refused open-socket callback with the same code as a refused connection, so the cause
+            // comes from the guard's own state: the policy refused the request only when it refused EVERY candidate
+            // address. Allowed candidates that failed to connect (or to get a socket) keep the ordinary reason.
+            failed.transportFailure = TransportFailure::RefusedByPolicy;
+            failed.errorMessage = "transport refused by connect policy: every resolved address was refused before a "
+                                  "socket was created (loopback only); curl error "
+                + std::to_string(static_cast<int>(code));
+        }
+        failed.nativeCurlCode = static_cast<int>(code);
+        failed.connectAttempts = allowedOpens;
+        failed.blockedConnectAttempts = blockedOpens;
+        // A partial body is never published. Only a request that opted into maxResponseBytes also reports what was
+        // actually received (status, headers); the unbounded mode keeps its historical failure projection.
+        if (request.maxResponseBytes.has_value()) {
+            long receivedStatus = 0;
+            curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &receivedStatus);
+            failed.statusCode = static_cast<int>(receivedStatus);
+            failed.headers = receiver.takeHeaders();
+        }
+        return failed;
     }
 
     long statusCode = 0;
@@ -430,8 +470,11 @@ HttpResponse performRequest(const HttpRequest& request)
 
     HttpResponse response;
     response.statusCode = static_cast<int>(statusCode);
-    response.body = std::move(responseBody);
-    response.headers = std::move(responseHeaders);
+    response.body = receiver.takeBody();
+    response.headers = receiver.takeHeaders();
+    response.nativeCurlCode = static_cast<int>(code);
+    response.connectAttempts = allowedOpens;
+    response.blockedConnectAttempts = blockedOpens;
     return response;
 }
 

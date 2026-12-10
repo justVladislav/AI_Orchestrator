@@ -166,12 +166,20 @@ struct ManifestRunRoutingContext {
 // (read-only). Fails with kRouteResolutionFailedCode when a routing member has no
 // assignment, a provider or model is missing, and with kRouteIdentityMismatchCode
 // when what the repositories/snapshot hold no longer matches the frozen record.
+//
+// L4-h A2, requireAgentToolAdmission (default false = the old behaviour exactly): when true, every member that runs an agent session (the
+// only member of a single-assignment Manifest; in a roster the lead Architect and every member with workspace access) must also be allowed by
+// the per-model agent-tool admission policy over the records read NOW. A refusal is returned with the policy's own agent_admission.* code and
+// fixed message. This is what makes a Retry or a queued Run - which never passes plan resolution again - refuse a revoked or stale permission.
+// buildTaskRouteResolver/buildManifestRunRoutingContext are the real backend's route authority; TaskRouteResolver::create/fromInputs is not an
+// authorizer (the last defence is the session factory).
 [[nodiscard]] common::Result<TaskRouteResolver> buildTaskRouteResolver(
     const ManifestRoutingRecord& routing,
     const std::vector<StageModelAssignment>& assignments,
     const IProviderRepository& providers,
     const IModelRepository& models,
-    std::uint64_t runMaxOutputTokens);
+    std::uint64_t runMaxOutputTokens,
+    bool requireAgentToolAdmission = false);
 
 // The one display label of a route: "Provider / Model", with the model API id when it has
 // no display name and the model alone when the provider has no name. Shared by the
@@ -187,6 +195,7 @@ struct ManifestRunRoutingContext {
     const std::vector<StageModelAssignment>& assignments,
     const IProviderRepository& providers,
     const IModelRepository& models,
-    std::uint64_t runMaxOutputTokens);
+    std::uint64_t runMaxOutputTokens,
+    bool requireAgentToolAdmission = false);
 
 } // namespace ai::application

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "../../Providers/Providers_Objects"
 
 // One participant of the per-Run roster in NewRunDialog. It shows the entry it is
 // given and reports every edit through fieldChanged(field, value); the dialog owns
@@ -28,6 +29,36 @@ ColumnLayout {
     required property bool workspaceAccess
 
     signal fieldChanged(string field, var value)
+
+    // L4-h C1: the permission state of the CHOSEN models, read-only, from the choice the row already has. The primary comes from
+    // agentChoices[modelChoiceIndex]; the fallback list has a "none" entry first, so the fallback is fallbackChoices[fallbackChoiceIndex + 1].
+    // A missing choice or one without the fields shows nothing. Purely informational: the Backend re-reads the permission when a Run starts.
+    readonly property var primaryChoice: row.agentChoices && row.modelChoiceIndex >= 0 && row.modelChoiceIndex < row.agentChoices.length
+                                         ? row.agentChoices[row.modelChoiceIndex] : null
+    readonly property var fallbackChoice: row.fallbackChoices && row.fallbackChoiceIndex >= 0 && row.fallbackChoiceIndex + 1 < row.fallbackChoices.length
+                                          ? row.fallbackChoices[row.fallbackChoiceIndex + 1] : null
+    function admissionOf(choice) {
+        if (!choice || choice.agentToolAdmissionState === undefined) return null
+        return {
+            available: choice.agentToolAdmissionStateAvailable === true,
+            state: choice.agentToolAdmissionState,
+            allowed: choice.agentToolAdmissionAllowed === true,
+            requiresAdmission: choice.agentToolAdmissionRequired === true,
+            canGrant: choice.agentToolAdmissionCanGrant === true,
+            canRevoke: choice.agentToolAdmissionCanRevoke === true,
+            message: choice.agentToolAdmissionMessage
+        }
+    }
+
+    // L5-1: the context settings the CATALOG holds for the chosen primary model (information only: configured, not measured; the Backend and
+    // the Start button do not read it). No statement for a cloud model, no choice or a choice without the fields.
+    function contextStateOf(choice) {
+        if (!choice || choice.modelContextDeclarationApplicable !== true) return ""
+        return choice.modelContextDeclarationState === undefined ? "" : choice.modelContextDeclarationState
+    }
+    function contextMessageOf(choice) {
+        return contextStateOf(choice) === "" || choice.modelContextDeclarationMessage === undefined ? "" : choice.modelContextDeclarationMessage
+    }
 
     Layout.fillWidth: true
     spacing: row.hostWindow.dp(4)
@@ -63,6 +94,33 @@ ColumnLayout {
             font.pixelSize: row.hostWindow.dp(9)
             onActivated: selectedIndex => row.fieldChanged("modelChoiceIndex", selectedIndex)
         }
+    }
+    // The panel hides itself when there is nothing to say (no choice, no fields, a cloud model).
+    ModelAgentAdmissionPanel {
+        id: primaryAdmission
+        objectName: "rosterPrimaryAdmission"
+        Layout.fillWidth: true
+        Layout.leftMargin: row.hostWindow.dp(76)
+        compact: true
+        readOnly: true
+        hostWindow: row.hostWindow
+        colors: row.colors
+        admission: row.admissionOf(row.primaryChoice)
+        runtimeAvailable: row.primaryChoice !== null && row.primaryChoice.agentAdmissionAvailable === true
+    }
+    Text {
+        objectName: "rosterPrimaryContext"
+        Layout.fillWidth: true
+        Layout.leftMargin: row.hostWindow.dp(76)
+        // The layout of this row has its own minimum width (the controls above), so a fill-width text could be given more than the row has:
+        // the notice is never wider than the row itself.
+        Layout.maximumWidth: Math.max(0, row.width - row.hostWindow.dp(76))
+        visible: text.length > 0
+        text: row.contextMessageOf(row.primaryChoice)
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        color: (row.contextStateOf(row.primaryChoice) === "declared") ? row.colors.textSecondary : row.colors.warning
+        font.pixelSize: row.hostWindow.dp(9)
     }
     RowLayout {
         Layout.fillWidth: true
@@ -150,5 +208,18 @@ ColumnLayout {
                 row.fieldChanged("fallbackMissing", false)
             }
         }
+    }
+    // A Manifest roster has no fallback model, so nothing is shown for it.
+    ModelAgentAdmissionPanel {
+        id: fallbackAdmission
+        objectName: "rosterFallbackAdmission"
+        Layout.fillWidth: true
+        Layout.leftMargin: row.hostWindow.dp(76)
+        compact: true
+        readOnly: true
+        hostWindow: row.hostWindow
+        colors: row.colors
+        admission: row.manifestRoster ? null : row.admissionOf(row.fallbackChoice)
+        runtimeAvailable: row.fallbackChoice !== null && row.fallbackChoice.agentAdmissionAvailable === true
     }
 }

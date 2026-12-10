@@ -90,12 +90,25 @@ Basic.Popup {
                             let line = qsTr("%1 executions").arg(data.executionCount)
                             if (Number(data.compactionCount || 0) > 0)
                                 line += "  ·  " + qsTr("%1 compactions").arg(data.compactionCount)
-                            line += "  ·  " + qsTr("%1 in / %2 out").arg(data.inputLabel).arg(data.outputLabel)
+                            line += "  ·  " + (data.usageIncomplete === true
+                                                       ? qsTr("%1 in / %2 out recorded") : qsTr("%1 in / %2 out"))
+                                                      .arg(data.inputLabel).arg(data.outputLabel)
                             if (Number(data.executionCount) > 0)
                                 line += "  ·  " + qsTr("%1 ms avg").arg(data.averageLatencyMs)
                             return line
                         }
                         color: colors.textSecondary
+                        font.pixelSize: hostWindow.dp(9)
+                        wrapMode: Text.WordWrap
+                    }
+                    // L4-h B2: this model has provider turns whose usage was never recorded.
+                    Text {
+                        objectName: "modelUsageIncompleteLabel"
+                        visible: modelRow.modelData.usageIncomplete === true
+                        Layout.fillWidth: true
+                        text: qsTr("Token usage incomplete. Some provider turns have no recorded usage. Token and cost totals are incomplete.")
+                        textFormat: Text.PlainText
+                        color: colors.warning
                         font.pixelSize: hostWindow.dp(9)
                         wrapMode: Text.WordWrap
                     }

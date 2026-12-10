@@ -1,4 +1,6 @@
 #include "ai/application/execution/ExecutionManifestPlanner.hpp"
+#include "ai/application/agents/AgentRequestSizeAdvisory.hpp"
+#include "ai/application/agents/FailedProviderTurnSettlement.hpp"
 #include "ai/application/budget/CostCalculation.hpp"
 #include "ai/application/workspace/FilesystemPathUtils.hpp"
 #include "ai/application/execution/RunWorkspaceScopeService.hpp"
@@ -1512,8 +1514,9 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         turnBudgetPartition = partitioned.value();
     }
 
+    // L4-h A2: the session is created FOR the identity of the beginSession() request below (the same three values, never a second catalog read).
     auto firstSessionResult = sessionFactory_.createSession(
-        sessionRequest.providerId, request.providerKind);
+        sessionRequest.providerId, request.providerKind, providers::agentSessionModelRefOf(sessionRequest));
     if (!firstSessionResult.success()) {
         outcome.errorCode = firstSessionResult.error()->code;
         outcome.errorMessage = firstSessionResult.error()->message;
@@ -1535,10 +1538,16 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
     std::size_t totalBytes = 0;
     std::size_t persistedTurns = 0;
     models::TokenUsage totalUsage;
+    // L4-h B1: this plan() call's own gap counter (see ExecutionManifestPlannerOutcome::unrecordedUsageTurns).
+    std::uint64_t unrecordedUsageTurns = 0;
     // Turn records the store refused: audit/diagnostic data only, so the Planner's result, usage and error code
     // are untouched and nothing is re-requested from the provider - but the loss is named on a failed outcome's
     // message and, on a success, as an audit line next to the normalizations.
     std::string lostTurnRecords;
+    // D3-2: the information-only request-size lines of this plan() call (report-only; never an error text, a normalization or a finding), the
+    // running number of the fresh sessions (runAttempt calls) they are named after, and the snapshot copied into every returned outcome.
+    std::vector<std::string> requestSizeWarnings;
+    std::size_t plannerAttemptNumber = 0;
 
     const auto finishAudit = [&](AgentToolSessionState state) {
         auditSession.state = state;
@@ -1562,6 +1571,35 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         outcome.successfulInspectionCalls = successfulCalls;
         outcome.totalReturnedBytes = totalBytes;
         outcome.usage = totalUsage;
+        outcome.unrecordedUsageTurns = unrecordedUsageTurns;
+        outcome.diagnosticWarnings = requestSizeWarnings;   // a snapshot, never an append: a repeated fillEvidence cannot duplicate a line
+    };
+
+    // L4-h B1: the settlement of a turn that WAS handed to the session and failed - the same shared component as the worker loop. Called
+    // exactly once per real begin/submit failure, never for a refused admission (that owns no slot). A known usage of a refused answer is
+    // counted (local aggregate and guard) and audited as a "refused" turn without any content; an unknown one becomes a gap; a new
+    // persistence/overflow failure of the guard is returned and replaces the session's own failure code.
+    const auto settleFailedTurn = [&](providers::IProviderAgentSession& providerSession, std::uint64_t requestedMaxOutputTokens)
+        -> std::optional<common::Error> {
+        const auto facts = providerSession.takeFailedTurnFacts();
+        const auto settled = settleFailedProviderTurn(
+            facts, totalUsage, request.longContextThresholdInputTokens, unrecordedUsageTurns, request.providerBudgetGuard.get());
+        if (settled.countedUsage.has_value()) {
+            const std::size_t turnIndex = persistedTurns++;
+            const auto record = refusedTurnRecord(generateUuid(), auditSession.sessionId, turnIndex, *settled.countedUsage,
+                std::chrono::system_clock::now(), requestedMaxOutputTokens);
+            std::string note;
+            if (!record.has_value()) {
+                note = "provider turn " + std::to_string(turnIndex) + " record not stored (usage_out_of_audit_range)";
+            } else if (const auto stored = toolExecution_.recordTurn(*record); !stored.success()) {
+                note = "provider turn " + std::to_string(turnIndex) + " record not stored (" + stored.error()->code + ")";
+            }
+            if (!note.empty() && lostTurnRecords.size() < 256) {
+                if (!lostTurnRecords.empty()) lostTurnRecords += "; ";
+                lostTurnRecords += note;
+            }
+        }
+        return settled.budgetError;
     };
 
     std::unordered_set<std::string> inspectTools;
@@ -1603,6 +1641,21 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         // violation, never silently executed as further inspection.
         std::optional<providers::NextTurnToolPolicy> pendingTerminalPolicy;
 
+        // D3-2: this FRESH session's own accumulator (primary, terminalization recovery and validation repair each start over) and its number.
+        // The size fact of a call that was really handed to the session is consumed right after the call - before any failed-turn settlement or
+        // early return - and a refused admission (no session call) never reaches it. Only the local kinds are estimated, against the configured
+        // window and the output the request itself reserves; the line is informational and changes nothing else.
+        const std::size_t attemptNumber = ++plannerAttemptNumber;
+        AgentRequestSizeAdvisor sizeAdvisor;
+        const auto observeRequestSize = [&] {
+            const auto fact = providerSession.takeRequestSizeFacts();
+            if (request.providerKind != "local" && request.providerKind != "openai_compatible") return;
+            if (auto line = sizeAdvisor.observe(
+                    fact, static_cast<std::uint64_t>(attemptRequest.maxOutputTokens), request.configuredContextWindowTokens)) {
+                requestSizeWarnings.push_back("planner attempt " + std::to_string(attemptNumber) + ": " + *line);
+            }
+        };
+
         if (request.providerBudgetGuard) {
             const auto allowed = request.providerBudgetGuard->beginProviderTurn(stopToken);
             if (!allowed.success()) {
@@ -1611,8 +1664,11 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
             }
         }
         auto turnResult = providerSession.beginSession(attemptRequest, stopToken);
-        if (!turnResult.success() && request.providerBudgetGuard) {
-            request.providerBudgetGuard->abandonProviderTurn();
+        observeRequestSize();
+        if (!turnResult.success()) {
+            if (const auto budgetError = settleFailedTurn(providerSession, attemptRequest.maxOutputTokens)) {
+                turnResult = common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
+            }
         }
         while (true) {
             if (!turnResult.success()) {
@@ -1641,15 +1697,24 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
             // receives the plain turn.usage and never reads the threshold.
             accumulateResponseUsage(
                 totalUsage, turn.usage, request.longContextThresholdInputTokens);
-            if (request.providerBudgetGuard) {
-                if (terminalWithoutUsage) {
-                    request.providerBudgetGuard->abandonProviderTurn();
-                } else {
-                    const auto recorded = request.providerBudgetGuard->completeProviderTurn(turn.usage);
-                    if (!recorded.success()) {
-                        return {false, false, false, {},
-                                recorded.error()->code, recorded.error()->message};
-                    }
+            // L4-h B1: a successful answer WITHOUT usable usage is settled from the adapter's own dispatch fact (MaybeSent = an unrecorded
+            // turn, NotSent = only the slot is released, Unspecified = the previous behaviour); a usage the provider REPORTED, an explicit
+            // 0/0 included, is a normal completed turn.
+            const bool noUsableUsage = !turn.usageExplicitlyReported && turn.usage.inputTokens == 0 && turn.usage.outputTokens == 0;
+            if (noUsableUsage && (terminalWithoutUsage || turn.dispatch == providers::TurnDispatch::NotSent)) {
+                providers::FailedTurnFacts facts;
+                facts.dispatch = turn.dispatch;
+                const auto settled = settleFailedProviderTurn(
+                    facts, totalUsage, request.longContextThresholdInputTokens, unrecordedUsageTurns, request.providerBudgetGuard.get());
+                if (settled.budgetError.has_value()) {
+                    return {false, false, false, {},
+                            settled.budgetError->code, settled.budgetError->message};
+                }
+            } else if (request.providerBudgetGuard) {
+                const auto recorded = request.providerBudgetGuard->completeProviderTurn(turn.usage, turn.usageExplicitlyReported);
+                if (!recorded.success()) {
+                    return {false, false, false, {},
+                            recorded.error()->code, recorded.error()->message};
                 }
             }
             AgentProviderTurn turnRecord;
@@ -1797,8 +1862,11 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                 pendingTerminalPolicy = forcedPolicy;
                 turnResult = providerSession.submitToolResults(
                     std::move(results), stopToken, forcedPolicy);
-                if (!turnResult.success() && request.providerBudgetGuard) {
-                    request.providerBudgetGuard->abandonProviderTurn();
+                observeRequestSize();
+                if (!turnResult.success()) {
+                    if (const auto budgetError = settleFailedTurn(providerSession, attemptRequest.maxOutputTokens)) {
+                        turnResult = common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
+                    }
                 }
                 continue;
             }
@@ -2178,7 +2246,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         ++outcome.repairAttempts;
 
         auto repairSessionResult = sessionFactory_.createSession(
-            sessionRequest.providerId, request.providerKind);
+            sessionRequest.providerId, request.providerKind, providers::agentSessionModelRefOf(sessionRequest));
         if (!repairSessionResult.success()) {
             finishAudit(AgentToolSessionState::Interrupted);
             outcome.errorCode = repairSessionResult.error()->code;

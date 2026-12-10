@@ -47,6 +47,16 @@ class ProjectCostController final : public QObject
     Q_PROPERTY(qulonglong compactionNoneCount READ compactionNoneCount NOTIFY summaryChanged)
     Q_PROPERTY(qulonglong pricingEvidenceCount READ pricingEvidenceCount NOTIFY summaryChanged)
     Q_PROPERTY(qulonglong incompletePriceCount READ incompletePriceCount NOTIFY summaryChanged)
+    // L4-h B2: the usage GAP of the ledger (provider turns whose usage was never recorded) next to, and independent of, an unset price.
+    // incompleteCostCount is the combined count (price OR gap; a row with both counts once) plus the incomplete compactions;
+    // incompletePriceCount keeps meaning price only. usageIncomplete is the Backend's decision - QML never derives it from numbers.
+    Q_PROPERTY(bool usageIncomplete READ usageIncomplete NOTIFY summaryChanged)
+    Q_PROPERTY(qulonglong unrecordedUsageExecutionCount READ unrecordedUsageExecutionCount NOTIFY summaryChanged)
+    Q_PROPERTY(qulonglong unrecordedUsageTurns READ unrecordedUsageTurns NOTIFY summaryChanged)
+    Q_PROPERTY(qulonglong incompleteCostCount READ incompleteCostCount NOTIFY summaryChanged)
+    // L4-h B2 follow-up R1: a counter of this total stopped at its ceiling (the ledger's gap counters or the combined count above). Metadata
+    // about the counters only: not an unset price, and not a claim that a provider turn was missed (usageIncomplete keeps that meaning).
+    Q_PROPERTY(bool usageCountersSaturated READ usageCountersSaturated NOTIFY summaryChanged)
     // Why the provider chart does or does not draw bars: "cost" | "tokens" | "incomplete" | "unavailable" | "empty".
     Q_PROPERTY(QString shareBasis READ shareBasis NOTIFY summaryChanged)
     // B3-III: the recording coverage of the compaction intents of the SAME scope and of the SAME read as the money (see
@@ -75,6 +85,11 @@ public:
     [[nodiscard]] qulonglong compactionNoneCount() const noexcept;
     [[nodiscard]] qulonglong pricingEvidenceCount() const noexcept;
     [[nodiscard]] qulonglong incompletePriceCount() const noexcept;
+    [[nodiscard]] bool usageIncomplete() const noexcept;
+    [[nodiscard]] qulonglong unrecordedUsageExecutionCount() const noexcept;
+    [[nodiscard]] qulonglong unrecordedUsageTurns() const noexcept;
+    [[nodiscard]] qulonglong incompleteCostCount() const noexcept;
+    [[nodiscard]] bool usageCountersSaturated() const noexcept;
     [[nodiscard]] QString shareBasis() const { return providers_.sharesBasis(); }
     [[nodiscard]] QAbstractItemModel* providers() noexcept { return &providers_; }
     [[nodiscard]] QVariantMap coverage() const;

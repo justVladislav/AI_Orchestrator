@@ -768,9 +768,11 @@ Dialog {
                     break
                 }
             }
-            if (choiceIndex < 0
-                    || ((entry.fallbackProviderId || entry.fallbackModelId)
-                        && fallbackChoiceIndex < 0))
+            // ALWAYS a boolean: "a || b" of two empty ids is the empty STRING, and writing that into the Bool role "fallbackMissing" of the
+            // ListModel is refused with a Qt warning. Any id counts as a stated fallback; it is missing when no choice matches the pair.
+            const hasFallback = Boolean(entry.fallbackProviderId || entry.fallbackModelId)
+            const fallbackMissing = hasFallback && fallbackChoiceIndex < 0
+            if (choiceIndex < 0 || fallbackMissing)
                 dialog.invalidPrefillTarget = true
             agentsModel.append({
                 "agentName": entry.agentName,
@@ -779,8 +781,7 @@ Dialog {
                 "modelChoiceIndex": choiceIndex,
                 "maxAttempts": entry.maxAttempts === undefined ? 1 : entry.maxAttempts,
                 "fallbackChoiceIndex": fallbackChoiceIndex,
-                "fallbackMissing": (entry.fallbackProviderId || entry.fallbackModelId)
-                                   && fallbackChoiceIndex < 0,
+                "fallbackMissing": fallbackMissing,
                 "workspaceAccess": entry.workspaceAccess || false,
                 "stageType": entry.stageType,
                 "position": entry.position,

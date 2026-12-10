@@ -16,6 +16,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "SqliteSchema.hpp"
+namespace { constexpr int kLatestSchemaVersion = ai::infrastructure::sqlite_detail::supportedSchemaVersion; }
 
 namespace {
 using namespace ai::application;
@@ -892,7 +894,7 @@ void testSchemaStep71IsRepeatableAndNeverDestroysData()
                 == "id,project_id,workspace_root,workspace_key,relative_path,path_key,inspection_complete,nested_sources_acknowledged,"
                    "approved_by,approved_at_ms,",
             "The table has the documented columns");
-        require(numberOf(workspace, "PRAGMA user_version;") == 75, "A new database is at version 75");
+        require(numberOf(workspace, "PRAGMA user_version;") == kLatestSchemaVersion, "A new database is at the latest schema version");
         require(numberOf(workspace, "SELECT count(*) FROM sqlite_master WHERE name IN ('project_output_approvals_pair_idx','project_output_approvals_limit');") == 2,
             "...with its index and its trigger");
     }
@@ -909,7 +911,7 @@ void testSchemaStep71IsRepeatableAndNeverDestroysData()
         require(repository.listForWorkspace("p1", outputApprovalWorkspaceKey("C:/ws")).value().size() == 2, "...and keeps every row");
         require(numberOf(store.workspace, "SELECT count(*) FROM sqlite_master WHERE name = 'project_output_approvals_limit';") == 1,
             "...and its trigger is back");
-        require(numberOf(store.workspace, "PRAGMA user_version;") == 75, "...at version 75");
+        require(numberOf(store.workspace, "PRAGMA user_version;") == kLatestSchemaVersion, "...at the latest schema version");
     }
     // Something of that name that is not the table (or has another shape) refuses the step and survives it.
     {
@@ -988,9 +990,9 @@ void testSchemaStep71IsRepeatableAndNeverDestroysData()
     {
         Workspace workspace;
         { auto database = workspace.open(); }
-        workspace.sql("PRAGMA user_version = 76;");
+        workspace.sql(("PRAGMA user_version = " + std::to_string(kLatestSchemaVersion + 1) + ";").c_str());
         const auto newer = SqliteDatabase::open(workspace.databasePath);
-        require(!newer.success() && newer.error()->code == "migration.unsupported_version", "Version 76 is refused");
+        require(!newer.success() && newer.error()->code == "migration.unsupported_version", "A version newer than the supported one is refused");
     }
 }
 

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+namespace { constexpr int kLatestSchemaVersion = ai::infrastructure::sqlite_detail::supportedSchemaVersion; }
 
 namespace {
 
@@ -178,13 +179,13 @@ void testAVersion74DatabaseUpgradesKeepsEveryRowAndTheCopyStaysAt74()
         const auto opened = SqliteDatabase::open(temp.database, backupTo(backups));
         require(opened.success(), "the version-74 database must upgrade");
         const auto& info = opened.value()->preMigrationBackup();
-        require(info.has_value() && info->fromVersion == 74 && info->toVersion == 75, "the copy names versions 74 and 75");
+        require(info.has_value() && info->fromVersion == 74 && info->toVersion == kLatestSchemaVersion, "the copy names version 74 and the latest schema version");
         copy = info->path;
     }
     require(rawNumber(copy, "PRAGMA user_version;") == 74, "the copy stays at version 74");
     require(step75ObjectCount(copy) == 0, "...without any object of step 75");
     require(legacyDump(copy) == before, "...with the data byte for byte");
-    require(rawNumber(temp.database, "PRAGMA user_version;") == 75, "the working database is at 75");
+    require(rawNumber(temp.database, "PRAGMA user_version;") == kLatestSchemaVersion, "the working database is at the latest schema version");
     require(step75ObjectCount(temp.database) == 6, "...with all six objects");
     require(legacyDump(temp.database) == before, "the financial history and the segments are byte for byte as before");
     require(namesIn(backups).size() == 1, "exactly one copy was taken");
@@ -210,7 +211,7 @@ void testNewDatabasesAndTheLatestVersionArePinned()
         const auto opened = SqliteDatabase::open(temp.database);
         require(opened.success(), "a new database opens");
     }
-    require(rawNumber(temp.database, "PRAGMA user_version;") == 75 && detail::supportedSchemaVersion == 75, "the latest schema is 75");
+    require(rawNumber(temp.database, "PRAGMA user_version;") == detail::supportedSchemaVersion, "the database is at the supported (latest) schema");
     require(step75ObjectCount(temp.database) == 6, "a new database has all six objects");
 }
 
@@ -221,11 +222,11 @@ void testAFutureVersionIsStillRefused()
         const auto opened = SqliteDatabase::open(temp.database);
         require(opened.success(), "create");
     }
-    require(rawExec(temp.database, "PRAGMA user_version = 76;").empty(), "rewind forward");
+    require(rawExec(temp.database, "PRAGMA user_version = " + std::to_string(detail::supportedSchemaVersion + 1) + ";").empty(), "rewind forward");
     const auto refused = SqliteDatabase::open(temp.database, backupTo(temp.root / "backups"));
-    require(!refused.success() && refused.error()->code == "migration.unsupported_version", "a version 76 database is refused");
+    require(!refused.success() && refused.error()->code == "migration.unsupported_version", "a database newer than the supported schema is refused");
     require(namesIn(temp.root / "backups").empty(), "...without a copy");
-    require(rawNumber(temp.database, "PRAGMA user_version;") == 76 && step75ObjectCount(temp.database) == 6, "...and untouched");
+    require(rawNumber(temp.database, "PRAGMA user_version;") == detail::supportedSchemaVersion + 1 && step75ObjectCount(temp.database) == 6, "...and untouched");
 }
 
 // ---- the replay over the step's own objects -------------------------------------------------------------------------------------
@@ -246,7 +247,7 @@ void testReplayingTheStepOverItsOwnObjectsKeepsEveryIntent()
         const auto opened = SqliteDatabase::open(temp.database, backupTo(temp.root / "backups"));
         require(opened.success(), "a replayed step over its own objects succeeds");
     }
-    require(rawNumber(temp.database, "PRAGMA user_version;") == 75, "...and ends at 75");
+    require(rawNumber(temp.database, "PRAGMA user_version;") == kLatestSchemaVersion, "...and ends at the latest schema version");
     require(rawText(temp.database,
                 "SELECT group_concat(id||'|'||state||'|'||ifnull(unresolved_marked_at_ms,'~'),';') FROM (SELECT * FROM project_memory_compaction_intents ORDER BY id);")
             == before,
@@ -271,7 +272,7 @@ void testHarmlessCommentsAndSpacingInTheStoredSqlAreAccepted()
         "plant the respelled table");
     const auto opened = SqliteDatabase::open(temp.database);
     require(opened.success(), "a respelled copy of the step's own table is accepted");
-    require(rawNumber(temp.database, "PRAGMA user_version;") == 75 && step75ObjectCount(temp.database) == 6, "...and the step completes");
+    require(rawNumber(temp.database, "PRAGMA user_version;") == kLatestSchemaVersion && step75ObjectCount(temp.database) == 6, "...and the step completes");
 }
 
 // ---- foreign same-named objects ---------------------------------------------------------------------------------------------------
@@ -371,7 +372,7 @@ void testAFailureLateInTheStepRollsBackTheObjectsCreatedBeforeIt()
     // The same database opens once the foreign object is gone.
     require(rawExec(temp.database, "DROP TRIGGER project_memory_compaction_records_intent_close;").empty(), "remove the foreign object");
     const auto retry = SqliteDatabase::open(temp.database);
-    require(retry.success() && rawNumber(temp.database, "PRAGMA user_version;") == 75, "...and then the step completes");
+    require(retry.success() && rawNumber(temp.database, "PRAGMA user_version;") == kLatestSchemaVersion, "...and then the step completes");
 }
 
 void testTheNormalizationNeitherHidesNorFakesCode()

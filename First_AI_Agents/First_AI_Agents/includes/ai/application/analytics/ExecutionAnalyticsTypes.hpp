@@ -53,13 +53,46 @@ struct ExecutionAggregate {
     // total, and not a proven lower bound). Appended last so no positional initialisation shifts.
     std::uint64_t unknownPriceExecutionCount {0};
 
+    // L4-h B2: a usage GAP is a different fact from a missing price. A row with unrecordedUsageTurns > 0 lost the usage of some provider
+    // turns (B1), so its recorded tokens and its recorded cost are only the part that was known - whatever its stored price state says.
+    // All of them are appended last (no positional initialisation shifts) and default to "nothing known to be missing".
+    //   unrecordedUsageExecutionCount  rows with unrecordedUsageTurns > 0 (a row counts ONCE, however many turns it lost)
+    //   unrecordedUsageTurns           the sum of the stored lost turns, saturating at UINT64_MAX
+    //   incompleteCostExecutionCount   rows whose cost is incomplete for EITHER reason (price unset OR usage gap): a UNION, not the sum
+    //                                  of the two counters above - a row with both reasons is one row
+    std::uint64_t unrecordedUsageExecutionCount {0};
+    std::uint64_t unrecordedUsageTurns {0};
+    std::uint64_t incompleteCostExecutionCount {0};
+    // True once any of the three new counters reached UINT64_MAX and stopped counting (they never wrap).
+    bool usageCountersSaturated {false};
+
+    // Some provider turn has no recorded usage (or a new counter saturated): every token and cost total of this aggregate is only what
+    // was recorded.
+    [[nodiscard]] constexpr bool usageIncomplete() const noexcept
+    {
+        return unrecordedUsageExecutionCount > 0 || unrecordedUsageTurns > 0 || usageCountersSaturated;
+    }
+
+    // Rows whose cost cannot be shown as an exact total, for any reason. At least each single counter, so an aggregate built by hand
+    // with only the old unknownPriceExecutionCount filled in keeps its previous meaning.
+    [[nodiscard]] constexpr std::uint64_t incompleteCostCount() const noexcept
+    {
+        std::uint64_t count = unknownPriceExecutionCount;
+        if (unrecordedUsageExecutionCount > count) count = unrecordedUsageExecutionCount;
+        if (incompleteCostExecutionCount > count) count = incompleteCostExecutionCount;
+        return count;
+    }
+
+    // Whether costMicros is fit to be shown as a COMPLETE total: it is not once a price is unset, a usage gap exists or a counter
+    // saturated.
     [[nodiscard]] constexpr ExecutionPriceState priceState() const noexcept
     {
         if (executionCount == 0) return ExecutionPriceState::None;
-        if (unknownPriceExecutionCount == 0) return ExecutionPriceState::Known;
+        const auto incomplete = incompleteCostCount();
+        if (incomplete == 0 && !usageCountersSaturated) return ExecutionPriceState::Known;
         // A positive recorded amount is shown as an incomplete estimate even when every execution was incomplete.
         if (costMicros > 0) return ExecutionPriceState::Partial;
-        if (unknownPriceExecutionCount < executionCount) return ExecutionPriceState::Partial;
+        if (incomplete < executionCount) return ExecutionPriceState::Partial;
         // Nothing was priced at all: there is no amount, and it is not zero.
         return ExecutionPriceState::Unknown;
     }

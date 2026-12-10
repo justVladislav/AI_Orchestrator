@@ -1,6 +1,7 @@
 #include "ai/application/execution/TaskRouteResolver.hpp"
 
 #include "ai/application/agents/AgentToolTurnLoopRunner.hpp"
+#include "ai/application/catalog/AgentToolAdmission.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -49,6 +50,34 @@ std::optional<std::string> catalogProblem(
         return "The model of routing member '" + memberId + "' is disabled";
     }
     return std::nullopt;
+}
+
+// L4-h A2: the catalog problem of a member PLUS - when the Run requires it and the member runs an agent session - the user's per-model
+// agent-tool permission, decided by the same pure policy over the freshly read records. A catalog problem keeps the umbrella route code and
+// its message; an admission refusal keeps the policy's own code and fixed message (never hidden under the umbrella code), so a Retry or a
+// queued Run that never passed plan resolution is refused with the same reason.
+std::optional<common::Error> routeProblem(
+    const std::string& memberId,
+    const common::Result<std::optional<Provider>>& provider,
+    const common::Result<std::optional<Model>>& model,
+    bool admissionRequired)
+{
+    if (const auto problem = catalogProblem(memberId, provider, model)) {
+        return common::Error {kRouteResolutionFailedCode, *problem};
+    }
+    if (admissionRequired) {
+        const auto decision = evaluateAgentToolAdmission(*provider.value(), *model.value());
+        if (!decision.allowed) return common::Error {decision.code, decision.message};
+    }
+    return std::nullopt;
+}
+
+// Which frozen routing members run an agent session: the only member of a single-assignment Manifest, and in a roster the lead Architect
+// (the Planner) and every member with workspace access. A roster member that is neither is never started.
+bool memberRunsAgentSession(const ManifestRoutingRecord& routing, const ManifestRoutingMember& member)
+{
+    if (routing.mode == ManifestRoutingMode::SingleAssignment) return true;
+    return member.leadArchitect || member.workspaceAccess;
 }
 
 } // namespace
@@ -282,7 +311,8 @@ common::Result<TaskRouteResolver> buildTaskRouteResolver(
     const std::vector<StageModelAssignment>& assignments,
     const IProviderRepository& providers,
     const IModelRepository& models,
-    std::uint64_t runMaxOutputTokens)
+    std::uint64_t runMaxOutputTokens,
+    bool requireAgentToolAdmission)
 {
     std::vector<TaskRouteInput> inputs;
     inputs.reserve(routing.members.size());
@@ -295,8 +325,9 @@ common::Result<TaskRouteResolver> buildTaskRouteResolver(
         }
         const auto provider = providers.findById(assignment->providerId);
         const auto model = models.findById(assignment->modelId);
-        if (const auto problem = catalogProblem(member.memberId, provider, model)) {
-            return failure(kRouteResolutionFailedCode, *problem);
+        if (const auto problem = routeProblem(member.memberId, provider, model,
+                requireAgentToolAdmission && memberRunsAgentSession(routing, member))) {
+            return common::Result<TaskRouteResolver>::failure(*problem);
         }
         TaskRouteInput input;
         input.memberId = member.memberId;
@@ -324,10 +355,11 @@ common::Result<ManifestRunRoutingContext> buildManifestRunRoutingContext(
     const std::vector<StageModelAssignment>& assignments,
     const IProviderRepository& providers,
     const IModelRepository& models,
-    std::uint64_t runMaxOutputTokens)
+    std::uint64_t runMaxOutputTokens,
+    bool requireAgentToolAdmission)
 {
     auto taskRoutes = buildTaskRouteResolver(
-        routing, assignments, providers, models, runMaxOutputTokens);
+        routing, assignments, providers, models, runMaxOutputTokens, requireAgentToolAdmission);
     if (!taskRoutes.success()) {
         return common::Result<ManifestRunRoutingContext>::failure(*taskRoutes.error());
     }
@@ -350,8 +382,8 @@ common::Result<ManifestRunRoutingContext> buildManifestRunRoutingContext(
     }
     const auto leadProvider = providers.findById(leadAssignment->providerId);
     const auto leadModel = models.findById(leadAssignment->modelId);
-    if (const auto problem = catalogProblem(leadMember->memberId, leadProvider, leadModel)) {
-        return common::Result<ManifestRunRoutingContext>::failure({kRouteResolutionFailedCode, *problem});
+    if (const auto problem = routeProblem(leadMember->memberId, leadProvider, leadModel, requireAgentToolAdmission)) {
+        return common::Result<ManifestRunRoutingContext>::failure(*problem);
     }
 
     std::vector<ManifestRosterMemberInfo> rosterCatalog;
@@ -377,8 +409,9 @@ common::Result<ManifestRunRoutingContext> buildManifestRunRoutingContext(
             }
             const auto provider = providers.findById(assignment->providerId);
             const auto model = models.findById(assignment->modelId);
-            if (const auto problem = catalogProblem(member.memberId, provider, model)) {
-                return common::Result<ManifestRunRoutingContext>::failure({kRouteResolutionFailedCode, *problem});
+            if (const auto problem = routeProblem(member.memberId, provider, model,
+                    requireAgentToolAdmission && memberRunsAgentSession(routing, member))) {
+                return common::Result<ManifestRunRoutingContext>::failure(*problem);
             }
             const std::string modelLabel =
                 manifestRouteModelLabel(*provider.value(), *model.value());

@@ -25,6 +25,17 @@ struct AgentToolDefinition {
     // generation, and must never silently fall back to non-strict on a
     // malformed or unsupported schema. Defaults to false so every existing
     // tool definition keeps today's best-effort behavior unchanged.
+    //
+    // The OpenAI-compatible (local / openai_compatible Chat Completions)
+    // adapter cannot confirm provider-enforced conformance and therefore
+    // refuses a strict tool BY DEFAULT. A caller can instead choose, when it
+    // creates that adapter, the separate explicit policy
+    // providers::CompatibleToolSchemaPolicy::ValidateInApplication: the SAME
+    // unchanged definition (this flag included) is then accepted and every
+    // returned call's exact arguments are checked against the schema by the
+    // application before the call is used. That is a different guarantee
+    // (no promise about what the server generates), chosen per adapter object;
+    // it never edits this definition and the OpenAI/Anthropic adapters ignore it.
     bool strictInputSchema {false};
 };
 
