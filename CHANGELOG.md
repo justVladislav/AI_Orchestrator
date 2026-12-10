@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 - Unreleased
+## 1.1.0
 
 ### Local providers and model setup
 
@@ -21,7 +21,7 @@
 - The published 1.0.2 executable cannot open schema 79. Downgrade requires the matching saved database/profile and executable; the application does not migrate backwards.
 - Add offline coverage for local-provider contracts, argument validation/admission, pricing, request limits, provider UI and sequential real approve/apply gates. Refine the Drafts popup test's readiness handling; this does not establish the cause of the earlier intermittent failure.
 - Live local-model evidence is limited to one gemma4:26b configuration and one/two-task Create scenarios with human Apply. The two-task success used Retry and has review-protocol exceptions; backend checks were existence-only. Other models/operations, higher parallelism and build/lint/test verification of local-model output are not live-certified.
-- Exact-source full CI, Release packaging and clean-machine/upgrade acceptance are pending for 1.1.0. See the [upgrade and validation guide](docs/releases/1.1.0.md). This entry is not a release-verification report.
+- Exact-source CI, Release packaging and clean-machine/upgrade results are recorded in the verification report attached to each published package. See the [upgrade and validation guide](docs/releases/1.1.0.md) for the required checks. This entry is not a release-verification report.
 
 ## 1.0.2 - 2026-11-08
 

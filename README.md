@@ -6,7 +6,7 @@ The validated project-verification path is **C++ and Qt/QML projects on Windows 
 
 Your workspace stays under your control. A model response is a proposal, not permission to modify files.
 
-Version **1.1.0 is in preparation**. It adds same-computer OpenAI-compatible chat and agent sessions, explicit model-tool admission and free-price declarations, local request limits, and provider/model setup guidance. Its database schema is **79**. See the [changelog](CHANGELOG.md) and [1.1.0 upgrade and validation guide](docs/releases/1.1.0.md) for the tested scope, remaining release checks and update requirements. The [1.0.2 guide](docs/releases/1.0.2.md) remains the historical record of that release.
+Version **1.1.0** adds same-computer OpenAI-compatible chat and agent sessions, explicit model-tool admission and free-price declarations, local request limits, and provider/model setup guidance. Its database schema is **79**. See the [changelog](CHANGELOG.md) and [1.1.0 upgrade and validation guide](docs/releases/1.1.0.md) for the tested scope, required release checks and update requirements. The [1.0.2 guide](docs/releases/1.0.2.md) remains the historical record of that release.
 
 ## Features
 
