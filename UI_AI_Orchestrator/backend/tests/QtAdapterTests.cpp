@@ -50,6 +50,7 @@
 #include <ai/ui/RunListModel.hpp>
 #include <ai/ui/RunStageModel.hpp>
 #include "../../test_support/QtTestSupport.hpp"
+#include "../../test_support/RefusingLoopbackServer.hpp"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -1053,6 +1054,7 @@ void testManifestControllerExposesDiagnosticsThatAreNotAttributionDebt()
 void testManifestRosterRunSelectsTheManifestWorkflowAndReopensAsAManifestRoster()
 {
     TempWorkspace workspace;
+    ai::ui::test_support::RefusingLoopbackServer failureEndpoint;
     auto bridgeOwner = std::make_unique<BackendBridge>(workspace.databasePathQt());
     BackendBridge& bridge = *bridgeOwner;
     assert(bridge.storageAvailable());
@@ -1065,12 +1067,13 @@ void testManifestRosterRunSelectsTheManifestWorkflowAndReopensAsAManifestRoster(
     ProviderCatalogController& catalog = bridge.providerCatalogController();
     const QString providerId = catalog.createProvider(
         QStringLiteral("Roster test provider"), QStringLiteral("local"),
-        QStringLiteral("http://127.0.0.1:11434/v1"));
+        failureEndpoint.baseUrl());
     assert(!providerId.isEmpty());
     const QString modelId = catalog.createModel(
         providerId, QStringLiteral("roster-test-model"), QStringLiteral("Roster test model"),
         32768, 4096, 0, 0);
     assert(!modelId.isEmpty());
+    if (bridge.agentAdmissionAvailable()) assert(catalog.setModelAgentToolAdmission(modelId, true));
 
     const auto row = [&](const QString& stageType, const QString& role, bool lead,
                          bool workspaceAccess, int position) {
@@ -1336,6 +1339,7 @@ void testManifestRosterRunSelectsTheManifestWorkflowAndReopensAsAManifestRoster(
 void testLegacyConversionControllerShowsThePreviewAndConfirmsOnlyByFingerprint()
 {
     TempWorkspace workspace;
+    ai::ui::test_support::RefusingLoopbackServer failureEndpoint;
     auto bridgeOwner = std::make_unique<BackendBridge>(workspace.databasePathQt());
     BackendBridge& bridge = *bridgeOwner;
     assert(bridge.storageAvailable());
@@ -1348,12 +1352,13 @@ void testLegacyConversionControllerShowsThePreviewAndConfirmsOnlyByFingerprint()
     ProviderCatalogController& catalog = bridge.providerCatalogController();
     const QString providerId = catalog.createProvider(
         QStringLiteral("Conversion test provider"), QStringLiteral("local"),
-        QStringLiteral("http://127.0.0.1:11434/v1"));
+        failureEndpoint.baseUrl());
     assert(!providerId.isEmpty());
     const QString modelId = catalog.createModel(
         providerId, QStringLiteral("conversion-test-model"), QStringLiteral("Conversion test model"),
         32768, 4096, 0, 0);
     assert(!modelId.isEmpty());
+    if (bridge.agentAdmissionAvailable()) assert(catalog.setModelAgentToolAdmission(modelId, true));
 
     RunController& runs = bridge.runController();
     runs.refreshAgentChoices();
@@ -2710,6 +2715,7 @@ void testSuccessfulApplyUpdatesSelectedProposalDetailInPlace()
 void testSingleSessionLifecycle()
 {
     TempWorkspace workspace;
+    ai::ui::test_support::RefusingLoopbackServer failureEndpoint;
     // This scenario intentionally keeps a large number of Qt value objects
     // alive at once. Keep the equally large composition root off the Windows
     // test thread's stack: small, unrelated controller-layout changes used to
@@ -2765,7 +2771,7 @@ void testSingleSessionLifecycle()
     const QString providerId = catalog.createProvider(
         QStringLiteral("Local test provider"),
         QStringLiteral("local"),
-        QStringLiteral("http://127.0.0.1:11434/v1"));
+        failureEndpoint.baseUrl());
     assert(!providerId.isEmpty());
     assert(catalog.providers()->rowCount() == 1);
     const QString modelId = catalog.createModel(
@@ -2959,6 +2965,8 @@ void testSingleSessionLifecycle()
 
     // The custom-roster Qt command must preserve the execution graph policy
     // in SQLite instead of flattening it into a sequential QML-only list.
+    // This fixture opts in explicitly, just as a user must for a local workspace agent.
+    if (bridge.agentAdmissionAvailable()) assert(catalog.setModelAgentToolAdmission(modelId, true));
     QVariantList graphRoster;
     graphRoster.push_back(QVariantMap {
         {QStringLiteral("stageType"), QStringLiteral("architect")},

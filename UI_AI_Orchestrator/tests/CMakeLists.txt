@@ -34,6 +34,7 @@ target_link_libraries(AIOrchestrator_QmlFrontend_tests
     PRIVATE
         Qt6::Quick
         Qt6::QuickControls2
+        Qt6::Network
         UI_AI_Orchestrator_Content
         UI_AI_Orchestrator_Contentplugin
         AIOrchestrator_Backend

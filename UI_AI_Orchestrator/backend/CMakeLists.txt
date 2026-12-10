@@ -130,6 +130,7 @@ target_link_libraries(AIOrchestrator_Backend
 
 # Headless integration test for the Qt/controller boundary. It uses QCoreApplication
 # only and therefore does not require a display server or QML scene.
+find_package(Qt6 REQUIRED COMPONENTS Network) # Test-owned loopback failure endpoint.
 add_executable(AIOrchestrator_QtAdapter_tests
     tests/QtAdapterTests.cpp
     tests/ProjectOutputApprovalControllerTests.cpp
@@ -152,6 +153,7 @@ target_link_libraries(AIOrchestrator_QtAdapter_tests
     PRIVATE
         AIOrchestrator_Backend
         Qt6::Core
+        Qt6::Network
         # Test-only dependency: one recovery fixture deliberately writes a
         # raw Running row to simulate a crashed prior process. Production UI
         # code depends only on BackendRuntime.
@@ -184,6 +186,9 @@ add_custom_command(TARGET AIOrchestrator_QtAdapter_tests POST_BUILD
         "$<TARGET_FILE_DIR:AIOrchestrator_QtAdapter_tests>"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "$<TARGET_FILE:Qt6::Concurrent>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_QtAdapter_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Network>"
         "$<TARGET_FILE_DIR:AIOrchestrator_QtAdapter_tests>"
 )
 

@@ -426,10 +426,14 @@ public:
         owner_.reset(component.createWithInitialProperties(initial));
         root_ = qobject_cast<QQuickItem*>(owner_.get());
         if (root_ == nullptr) fatal("the harness is not an item");
+        // The fixture tests QML content, not native decorations. Keep the 900x760
+        // client area inside the CI desktop instead of asking Windows to shrink it.
+        window_.setFlags(Qt::Window | Qt::FramelessWindowHint);
         window_.resize(900, 760);
         root_->setParentItem(window_.contentItem());
         window_.show();
         if (!waitForCondition("form window exposed", [&] { return window_.isExposed(); }, 5s)) fatal("the window is not exposed");
+        if (!waitForCondition("form client size", [&] { return window_.size() == QSize(900, 760); }, 5s)) fatal("the client size was changed by the window manager");
         window_.requestActivate();
         if (!waitForCondition("form window active", [&] { return window_.isActive(); }, 5s)) fatal("the window did not become active (key events need it)");
         form_ = root_->findChild<QObject*>(QStringLiteral("providerForm"));

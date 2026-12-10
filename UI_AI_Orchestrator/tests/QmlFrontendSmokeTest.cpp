@@ -34,6 +34,7 @@
 #include <ai/ui/RunListModel.hpp>
 #include <ai/ui/RunStageModel.hpp>
 #include "../test_support/QtTestSupport.hpp"
+#include "../test_support/RefusingLoopbackServer.hpp"
 #include "ProjectMemoryOutcomeQmlTests.hpp"
 #include "ProjectCostQmlTests.hpp"
 #include "CompactionCoverageQmlTests.hpp"
@@ -2070,6 +2071,7 @@ int main(int argc, char* argv[])
     QGuiApplication app(argc, argv);
     checkpoint("QGuiApplication constructed");
     TempWorkspace workspace;
+    ai::ui::test_support::RefusingLoopbackServer failureEndpoint;
 
     // Heap-owned, matching QtAdapterTests.cpp's own established fix for the
     // identical Windows-stack-layout-sensitive destructor crash a
@@ -5093,12 +5095,13 @@ int main(int argc, char* argv[])
         ProviderCatalogController& conversionCatalog = backend.providerCatalogController();
         const QString conversionProviderId = conversionCatalog.createProvider(
             QStringLiteral("Conversion provider"), QStringLiteral("local"),
-            QStringLiteral("http://127.0.0.1:11434/v1"));
+            failureEndpoint.baseUrl());
         assert(!conversionProviderId.isEmpty());
         const QString conversionModelId = conversionCatalog.createModel(
             conversionProviderId, QStringLiteral("conversion-model"),
             QStringLiteral("Conversion model"), 32768, 4096, 0, 0);
         assert(!conversionModelId.isEmpty());
+        if (backend.agentAdmissionAvailable()) assert(conversionCatalog.setModelAgentToolAdmission(conversionModelId, true));
         RunController& conversionRuns = backend.runController();
         conversionRuns.refreshAgentChoices();
         assert(ai::ui::test_support::waitForCondition("conversion catalog choice loaded", [&] {

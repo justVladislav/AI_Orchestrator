@@ -393,12 +393,14 @@ public:
         owner_.reset(component.createWithInitialProperties(initial));
         root_ = qobject_cast<QQuickItem*>(owner_.get());
         if (root_ == nullptr) fatal("the page harness is not an item");
+        window_.setFlags(Qt::Window | Qt::FramelessWindowHint);
         window_.resize(width, height);
         root_->setWidth(width);
         root_->setHeight(height);
         root_->setParentItem(window_.contentItem());
         window_.show();
         if (!waitForCondition("page window exposed", [&] { return window_.isExposed(); }, 5s)) fatal("the page window is not exposed");
+        if (!waitForCondition("page client size", [&] { return window_.size() == QSize(width, height); }, 5s)) fatal("the client size was changed by the window manager");
         if (!waitForCondition("the real ProvidersPage exists", [&] { return root_->findChild<QObject*>(QStringLiteral("providersPage")) != nullptr; }, 5s))
             fatal("the real ProvidersPage was not created");
     }
@@ -588,6 +590,17 @@ public:
     {
         click("providerConnectionModelsButton");
         until("the model list popup opened", [&] { return obj("providerModelsBrowser")->property("opened").toBool(); });
+        // Popup.opened precedes ListView's layout/delegate polish on some runs.
+        // Wait for real geometry and delegates; keep the warning gate unchanged.
+        until("the opened model list has geometry and delegates", [&] {
+            const auto expected = popupResult().value(QStringLiteral("rows")).toList().size();
+            QObject* list = obj("providerModelsList");
+            if (list->property("count").toInt() != expected) return false;
+            const auto instantiated = rows().size();
+            return expected == 0 || (list->property("height").toDouble() > 0
+                && list->property("width").toDouble() > 0
+                && instantiated >= static_cast<std::size_t>(expected <= 16 ? expected : 1));
+        });
     }
     void closeModels()
     {
@@ -1153,13 +1166,19 @@ void u7u8Invalidation(QQmlEngine& engine)
 
     // a model-only change: the report is intact, the label changes, no Stale, no new discover
     PCHECK(rig.catalog.setModelEnabled(q(alphaModel), false), "U7 model-only: a real disable through the catalog controller");
-    host.pump();
+    host.until("the disabled membership reaches the delegate", [&] {
+        const auto rows = host.rows();
+        return rows.size() == 3 && rows[0].membership == L("In catalog (disabled)");
+    });
     PCHECK(host.readPanel().state == QStringLiteral("report") && host.popupVisible(), "U7 model-only: the report and the popup are intact");
     PCHECK(host.rows().size() == 3 && host.rows()[0].membership == L("In catalog (disabled)"), "U7 model-only: the label of alpha is now 'In catalog (disabled)'");
     PCHECK(rig.port.calls() == requests, "U7 model-only: no new discover");
     checkInvariant(host, rig, "U8 after the model-only disable");
     const QString betaId = q(rig.addModel(id, "beta"));
-    host.pump();
+    host.until("the new membership reaches the delegate", [&] {
+        const auto rows = host.rows();
+        return rows.size() == 3 && rows[1].membership == L("In catalog");
+    });
     PCHECK(host.rows().size() == 3 && host.rows()[1].membership == L("In catalog"), "U7 model-only: a new catalog model labels beta 'In catalog'");
     PCHECK(rig.port.calls() == requests && host.readPanel().state == QStringLiteral("report"), "U7 model-only: still one request, still a report");
     checkInvariant(host, rig, "U8 after the model-only create");
@@ -1362,7 +1381,10 @@ void u9Browser(QQmlEngine& engine)
             host.obj("providerModelsBrowser")->property("width").toDouble(), host.obj("providerModelsBrowser")->property("height").toDouble());
         PCHECK(host.windowRect().contains(dialog), "U9 500: the popup lies inside the window");
         list->setProperty("contentY", list->property("contentHeight").toDouble() - height);
-        host.pump();
+        host.until("U9 500: last row polished after scrolling", [&] {
+            for (const auto& row : host.rows()) if (row.name == L("m499")) return true;
+            return false;
+        });
         bool lastVisible = false;
         for (const auto& row : host.rows()) lastVisible = lastVisible || row.name == L("m499");
         PCHECK(lastVisible, "U9 500: after scrolling to the end the last row exists");
@@ -1627,7 +1649,10 @@ void r1Models500(QQmlEngine& engine)
         PCHECK(host.windowRect().contains(dialog), label + ": the popup lies inside the window");
         PCHECK(host.reachable(host.obj("providerModelsCloseButton")), label + ": Close is reachable");
         list->setProperty("contentY", list->property("contentHeight").toDouble() - height);
-        host.pump();
+        host.until(label + ": last row polished after scrolling", [&] {
+            for (const auto& row : host.rows()) if (row.name == L("m499")) return true;
+            return false;
+        });
         bool last = false;
         for (const auto& row : host.rows()) last = last || row.name == L("m499");
         PCHECK(last, label + ": the last row exists after scrolling to the end");
