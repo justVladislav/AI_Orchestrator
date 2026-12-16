@@ -29,6 +29,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "SqliteSchema.hpp"
+namespace { constexpr int kLatestSchemaVersion = ai::infrastructure::sqlite_detail::supportedSchemaVersion; }
 
 namespace {
 
@@ -311,7 +313,7 @@ std::vector<FieldVariant> mismatchingVariants()
 void testANewDatabaseHasExactlyTheStep75Objects(bool memory)
 {
     Db db(memory);
-    require(db.scalar("PRAGMA user_version;") == 75, "a new database is at version 75");
+    require(db.scalar("PRAGMA user_version;") == kLatestSchemaVersion, "a new database is at the latest schema version");
     const detail::CompactionIntentSchemaObject* objects = detail::compactionIntentSchemaObjects();
     for (int i = 0; i < detail::kCompactionIntentSchemaObjectCount; ++i) {
         const auto& object = objects[i];

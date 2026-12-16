@@ -360,6 +360,24 @@ std::string renderIntegrationAdvice(std::string_view content)
     return out.str();
 }
 
+// L6-F1: what the verification reports CLAIM. The typed result (statuses, identity, gate) is untouched; these texts only say how far
+// the declared Backend checks reach. An inspect_paths check proves that the required outputs exist in the candidate, nothing about
+// what they contain, and "no build or lint command check was declared" is not a build that ran.
+constexpr std::string_view kDeclaredChecksScopeSentence =
+    "These results cover the declared Backend checks only; they do not prove every natural-language acceptance criterion.";
+constexpr std::string_view kInspectPathsScopeSentence =
+    "Path existence only; file contents were not checked.";
+constexpr std::string_view kNoCommandChecksSentence =
+    "No build or lint command checks were declared.";
+
+[[nodiscard]] bool isCommandBackedCheck(const ManifestVerificationCheckResult& check) noexcept
+{
+    // Only the two kinds that run an external build/lint command. CMakeTargetConsistency is an internal structural check and
+    // InspectPaths looks at paths; neither is a build.
+    return check.kind == ExecutionVerificationKind::CMakeBuild
+        || check.kind == ExecutionVerificationKind::QmlLint;
+}
+
 std::string renderVerificationSection(
     const ManifestProposalSetVerification& verification)
 {
@@ -384,10 +402,23 @@ std::string renderVerificationSection(
 
     out << "\n## Proposal safety and schema validation\n\nStatus: "
         << toString(verification.proposalSafetyStatus) << "\n";
-    out << "\n## Combined build, lint, and test verification\n\nStatus: "
-        << toString(verification.buildLintTestStatus) << "\n";
-    out << "\n## Acceptance-criteria verification\n\nStatus: "
-        << toString(verification.acceptanceStatus) << "\n";
+    out << "\n## Build and lint check results\n\n";
+    const bool anyCommandBackedCheck = std::any_of(verification.checks.begin(),
+        verification.checks.end(), isCommandBackedCheck);
+    if (!anyCommandBackedCheck) {
+        // Display only: the typed buildLintTestStatus (and the identity/gate that read it) is not recomputed here.
+        out << "Status: not_run\n\n" << kNoCommandChecksSentence << "\n";
+    } else {
+        out << "Status: " << toString(verification.buildLintTestStatus) << "\n";
+        for (const auto& check : verification.checks) {
+            if (!isCommandBackedCheck(check)) continue;
+            out << "- " << check.profileId << " / " << toString(check.kind)
+                << ": " << toString(check.status) << "\n";
+        }
+    }
+    out << "\n## Declared Backend check results\n\nStatus: "
+        << toString(verification.acceptanceStatus) << "\n"
+        << kDeclaredChecksScopeSentence << "\n";
     for (const auto& criterion : verification.criteria) {
         out << "- " << criterion.requirementId << " ["
             << (criterion.required ? "required" : "optional") << "]: "
@@ -399,6 +430,9 @@ std::string renderVerificationSection(
         out << "- " << check.profileId << " / " << toString(check.kind)
             << ": " << toString(check.status)
             << " (" << check.commandIdentity << ")\n";
+        if (check.kind == ExecutionVerificationKind::InspectPaths) {
+            out << "  " << kInspectPathsScopeSentence << "\n";
+        }
     }
     if (!verification.diagnostics.empty()) {
         out << "\n## Diagnostics\n\n"
@@ -416,8 +450,9 @@ std::string renderVerificationReport(
     if (!outcome.proposalSetVerification.has_value()) {
         out << "Disposition: not_run\n\n";
         out << "## Proposal safety and schema validation\n\nStatus: not_run\n\n";
-        out << "## Combined build, lint, and test verification\n\nStatus: not_run\n\n";
-        out << "## Acceptance-criteria verification\n\nStatus: not_run\n";
+        out << "## Build and lint check results\n\nStatus: not_run\n\n";
+        out << "## Declared Backend check results\n\nStatus: not_run\n"
+            << kDeclaredChecksScopeSentence << "\n";
         if (!outcome.executionErrorCode.empty()) {
             out << "\nExecution admission error: "
                 << outcome.executionErrorCode << "\n";
@@ -601,6 +636,27 @@ std::string plannerFailureMessage(const ExecutionManifestPlannerOutcome& outcome
     return out.str();
 }
 
+// D3-2: the Planner's request-size advisory lines (ExecutionManifestPlannerOutcome::diagnosticWarnings: report-only, bounded, content-free) get their
+// own section, one line per warning, and only when there is any - every other label and section of the report stays as it was.
+void appendDiagnosticWarnings(std::ostringstream& out, const ExecutionManifestPlannerOutcome& outcome)
+{
+    if (outcome.diagnosticWarnings.empty()) return;
+    out << "\n## Diagnostic warnings\n\n";
+    for (const auto& line : outcome.diagnosticWarnings) out << "- " << line << "\n";
+}
+
+// D3-2: the diagnostics of a Planner outcome that ends WITHOUT a Manifest (NoChangesNeeded, VerificationActionRequired): it has no findings and no
+// rejection to describe, so only its disposition and the warnings are written - the full report above would call such an outcome manifest_ready.
+std::string renderPlannerWarningsOnlyReport(const ExecutionManifestPlannerOutcome& outcome, std::string_view result)
+{
+    std::ostringstream out;
+    out << "# Manifest planner diagnostics\n\n"
+        << "Result: " << result << "\n";
+    appendDiagnosticWarnings(out, outcome);
+    out << "\nRaw planner submissions are intentionally not retained in this report.\n";
+    return out.str();
+}
+
 std::string renderPlannerDiagnostics(const ExecutionManifestPlannerOutcome& outcome)
 {
     // Real-Run observation (Run 1daf0451-c632-4465-8f43-0f8b8e6b3828,
@@ -677,6 +733,7 @@ std::string renderPlannerDiagnostics(const ExecutionManifestPlannerOutcome& outc
         out << "\n## Backend normalizations\n\n";
         for (const auto& line : outcome.normalizations) out << "- " << line << "\n";
     }
+    appendDiagnosticWarnings(out, outcome);
     out << "\nRaw planner submissions are intentionally not retained in this report.\n";
     return out.str();
 }
@@ -778,7 +835,7 @@ WorkflowResult ManifestWorkflowRunner::run(
     const auto routing = ManifestRouting::fromAssignments(context.run.assignmentSnapshot);
     auto routingContextResult = buildManifestRunRoutingContext(routing,
         context.run.assignmentSnapshot, providers_, models_,
-        context.run.providerBudget.maxOutputTokens);
+        context.run.providerBudget.maxOutputTokens, requireAgentToolAdmission_);
     if (!routingContextResult.success()) {
         return {false, RunStatus::Failed,
             routingContextResult.error()->code + ": "
@@ -1123,6 +1180,9 @@ WorkflowResult ManifestWorkflowRunner::run(
     // long-context threshold of `model` - the SAME Model object (routingContext.leadModel,
     // resolved once before the Run) whose prices later price planned.usage below.
     plannerRequest.longContextThresholdInputTokens = model.longContextPricing.thresholdInputTokens;
+    // D3-2: the CONFIGURED context window of the same frozen Model copy (0 = not declared; no default is assumed and the catalog is not read
+    // again). It only feeds the information-only request-size advisory of the Planner's local sessions.
+    plannerRequest.configuredContextWindowTokens = model.contextWindowTokens;
     // AG-17.1/17.5: the Backend-owned routing record and the repository-backed
     // roster catalog come from the same pre-resolved frozen identity. Both are
     // trusted inputs; neither is provider-authored.
@@ -1240,10 +1300,14 @@ WorkflowResult ManifestWorkflowRunner::run(
         finish.cacheCreationInputTokens = planned.usage.cacheCreationInputTokens;
         finish.cacheReadInputTokens = planned.usage.cacheReadInputTokens;
         finish.cacheCreationDuration = planned.usage.cacheCreationDuration;
+        // L4-h B1: the Planner's own gap counter (turns that may have been paid for without usable usage) is carried to the durable row.
+        finish.unrecordedUsageTurns = planned.unrecordedUsageTurns;
         // planned.usage was accumulated by the planning loop with `model`'s own threshold.
         const auto cost = computeAggregatedExecutionCostMicros(model, planned.usage);
         finish.costMicros = cost.costMicros;
         finish.costPriceKnown = cost.priceKnown;
+        // L2-1: recorded from the SAME Model copy that priced this usage, never re-read from the catalog at finish.
+        finish.priceDeclaration = provenPriceDeclaration(model);
         finish.latencyMs = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - plannerStartedAt).count());
@@ -1359,6 +1423,12 @@ WorkflowResult ManifestWorkflowRunner::run(
                 "manifest-verification-action-required-identity.v1.json", "application/json",
                 renderPlannerVerificationActionRequiredJson(*planned.verificationActionRequired)));
         }
+        if (artifactService_ != nullptr && !planned.diagnosticWarnings.empty()) {
+            static_cast<void>(artifactService_->createDiagnosticArtifact(
+                context.run.id, planningStage.id, ArtifactKind::Report,
+                "manifest-planning-diagnostics.md", "text/markdown",
+                renderPlannerWarningsOnlyReport(planned, "verification_action_required")));
+        }
         eventSink.publish(stageEvent(RunEventType::StageFailed, context.run.id,
             planningStage.id, 0.0, "Verification setup is required: " + summary));
         eventSink.publish(stageEvent(RunEventType::StageSkipped, context.run.id,
@@ -1446,6 +1516,13 @@ WorkflowResult ManifestWorkflowRunner::run(
             static_cast<void>(artifactService_->createDiagnosticArtifact(
                 context.run.id, planningStage.id, ArtifactKind::Report,
                 "manifest-planning-no-changes.md", "text/markdown", summary));
+            // D3-2: the request-size lines of this normal outcome stay in the Planner diagnostics (optional; disposition and status unchanged)
+            if (!planned.diagnosticWarnings.empty()) {
+                static_cast<void>(artifactService_->createDiagnosticArtifact(
+                    context.run.id, planningStage.id, ArtifactKind::Report,
+                    "manifest-planning-diagnostics.md", "text/markdown",
+                    renderPlannerWarningsOnlyReport(planned, "no_changes_needed")));
+            }
         }
 
         return {true, RunStatus::Completed,
@@ -1541,7 +1618,7 @@ WorkflowResult ManifestWorkflowRunner::run(
         0.5, planningStage.title + " completed: " + std::to_string(planned.manifest->tasks.size())
             + " task(s) frozen"));
     if (artifactService_ != nullptr
-        && (!planned.primaryRejectionCode.empty() || !planned.normalizations.empty())) {
+        && (!planned.primaryRejectionCode.empty() || !planned.normalizations.empty() || !planned.diagnosticWarnings.empty())) {
         const std::string diagnostics = renderPlannerDiagnostics(planned);
         static_cast<void>(artifactService_->createDiagnosticArtifact(
             context.run.id, planningStage.id, ArtifactKind::Report,
@@ -2090,6 +2167,8 @@ WorkflowResult ManifestWorkflowRunner::run(
                             computeSingleResponseCostMicros(model, response.value().usage);
                         finish.costMicros = cost.costMicros;
                         finish.costPriceKnown = cost.priceKnown;
+                        // L2-1: recorded from the SAME Model copy that priced this usage, never re-read from the catalog at finish.
+                        finish.priceDeclaration = provenPriceDeclaration(model);
                         finish.latencyMs = static_cast<std::uint64_t>(
                             std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - attemptStartedAt).count());

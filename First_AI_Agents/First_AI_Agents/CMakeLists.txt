@@ -32,17 +32,24 @@ set(CORE_SOURCES
     sourceFiles/agents/Agent.cpp
     sourceFiles/orchestration/Orchestrator.cpp
     sourceFiles/orchestration/ExecutionGraph.cpp
+    # P2-1: the request queue of local generation requests (standard C++ over the HTTP port; no libcurl, no catalog)
+    sourceFiles/http/RequestSlotRegistry.cpp
+    sourceFiles/http/SlotGatedHttpClient.cpp
 )
 
 set(RUNTIME_SOURCES
     sourceFiles/providers/OpenAIProvider.cpp
     sourceFiles/providers/OpenAIResponseParser.cpp
+    sourceFiles/providers/OpenAICompatibleChatProvider.cpp
+    sourceFiles/providers/OpenAICompatibleChatResponseParser.cpp
     sourceFiles/providers/AnthropicProvider.cpp
     sourceFiles/providers/AnthropicResponseParser.cpp
     sourceFiles/providers/MockProvider.cpp
     sourceFiles/orchestration/Workflow.cpp
     sourceFiles/orchestration/ProjectContextBuilder.cpp
     sourceFiles/http/HttpClient.cpp
+    sourceFiles/http/detail/CurlConnectPolicy.cpp
+    sourceFiles/http/detail/CurlResponseReceiver.cpp
     sourceFiles/http/HttpRetryPolicy.cpp
     sourceFiles/http/HttpTimeout.cpp
     sourceFiles/storage/FileStorage.cpp
@@ -122,6 +129,8 @@ set(APPLICATION_SOURCES
     sourceFiles/application/projects/WorkspaceContextService.cpp
     sourceFiles/application/catalog/ProviderCatalogTypes.cpp
     sourceFiles/application/catalog/ProviderCatalogService.cpp
+    sourceFiles/application/catalog/AgentToolAdmission.cpp
+    sourceFiles/application/agents/FailedProviderTurnSettlement.cpp
     sourceFiles/application/budget/ProviderExecutionBudget.cpp
     sourceFiles/application/budget/CostCalculation.cpp
     sourceFiles/application/budget/CacheDurationAccounting.cpp
@@ -133,12 +142,25 @@ set(APPLICATION_SOURCES
     sourceFiles/application/execution/WorkflowRouter.cpp
     sourceFiles/application/execution/ExecutionProfileWorkflowRunner.cpp
     sourceFiles/application/agents/AgentToolTurnLoopRunner.cpp
+    sourceFiles/application/agents/AgentRequestSizeAdvisory.cpp
     sourceFiles/application/execution/ManifestWorkerNoChanges.cpp
     sourceFiles/application/verification/ManifestProposalOverlay.cpp
     sourceFiles/application/verification/ManifestProposalSetVerifier.cpp
     sourceFiles/application/verification/QmlLintDiagnosticPolicy.cpp
     sourceFiles/application/verification/ManifestVerificationEnvironmentPreflight.cpp
     sourceFiles/application/providers/CredentialManagementService.cpp
+    sourceFiles/application/providers/ProviderEndpoint.cpp
+    sourceFiles/application/providers/LocalRequestLimit.cpp
+    sourceFiles/application/providers/LocalRequestLimitService.cpp
+    sourceFiles/application/providers/ProviderConfigGate.cpp
+    sourceFiles/application/providers/OpenAiModelListParser.cpp
+    sourceFiles/application/providers/ProviderConfigSnapshot.cpp
+    sourceFiles/application/providers/ModelDiscoveryReport.cpp
+    # L1-5b: the safe projection of a discovery outcome and the Qt-free sequencer of connection checks.
+    sourceFiles/application/providers/ModelDiscoveryView.cpp
+    sourceFiles/application/providers/ConnectionCheckCoordinator.cpp
+    # L1-6b: exact membership of a discovered model id in the provider catalog (pure, Qt-free).
+    sourceFiles/application/providers/ModelMembership.cpp
     sourceFiles/application/conversations/ChatTypes.cpp
     sourceFiles/application/conversations/ChatContextAssembler.cpp
     sourceFiles/application/conversations/ChatProjectContext.cpp
@@ -345,6 +367,112 @@ target_compile_features(FollowUpComposerQuote_tests PRIVATE cxx_std_20)
 target_link_libraries(FollowUpComposerQuote_tests PRIVATE AIOrchestrator::Application)
 ai_orchestrator_configure_target(FollowUpComposerQuote_tests)
 add_test(NAME FollowUpComposerQuote_tests COMMAND FollowUpComposerQuote_tests)
+
+add_executable(ProviderEndpoint_tests
+    tests/Unit/ProviderEndpointTests.cpp
+)
+target_compile_features(ProviderEndpoint_tests PRIVATE cxx_std_20)
+target_link_libraries(ProviderEndpoint_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(ProviderEndpoint_tests)
+add_test(NAME ProviderEndpoint_tests COMMAND ProviderEndpoint_tests)
+
+# L1-3a: the (epoch, mutating) change-detection gate of design section 3.5. Application-only; not wired into any service yet.
+add_executable(ProviderConfigGate_tests
+    tests/Unit/ProviderConfigGateTests.cpp
+)
+target_compile_features(ProviderConfigGate_tests PRIVATE cxx_std_20)
+target_link_libraries(ProviderConfigGate_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(ProviderConfigGate_tests)
+add_test(NAME ProviderConfigGate_tests COMMAND ProviderConfigGate_tests)
+set_tests_properties(ProviderConfigGate_tests PROPERTIES TIMEOUT 120)
+
+# L1-5b: the pure safe projection of a model-discovery outcome. Application-only.
+add_executable(ModelDiscoveryView_tests
+    tests/Unit/ModelDiscoveryViewTests.cpp
+)
+target_compile_features(ModelDiscoveryView_tests PRIVATE cxx_std_20)
+target_link_libraries(ModelDiscoveryView_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(ModelDiscoveryView_tests)
+add_test(NAME ModelDiscoveryView_tests COMMAND ModelDiscoveryView_tests)
+set_tests_properties(ModelDiscoveryView_tests PROPERTIES TIMEOUT 120)
+
+# L1-5b: the Qt-free connection-check sequencer against a fake port, the real catalog service over in-memory repositories, a
+# manual owner dispatcher and an event log. Application-only: no runtime, no database, no network, no Qt.
+add_executable(ConnectionCheckCoordinator_tests
+    tests/Unit/ConnectionCheckCoordinatorTests.cpp
+)
+target_compile_features(ConnectionCheckCoordinator_tests PRIVATE cxx_std_20)
+target_link_libraries(ConnectionCheckCoordinator_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(ConnectionCheckCoordinator_tests)
+add_test(NAME ConnectionCheckCoordinator_tests COMMAND ConnectionCheckCoordinator_tests)
+set_tests_properties(ConnectionCheckCoordinator_tests PROPERTIES TIMEOUT 120)
+
+# L1-6b: the pure exact membership of discovered model ids in the provider catalog. Application-only: no Qt, no I/O.
+add_executable(ModelMembership_tests
+    tests/Unit/ModelMembershipTests.cpp
+)
+target_compile_features(ModelMembership_tests PRIVATE cxx_std_20)
+target_link_libraries(ModelMembership_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(ModelMembership_tests)
+add_test(NAME ModelMembership_tests COMMAND ModelMembership_tests)
+set_tests_properties(ModelMembership_tests PROPERTIES TIMEOUT 120)
+
+# L1-4a: pure OpenAI-style model-list parser (design section 3.4 levels 1-3, completeness P1-P7, modelPresence).
+# Application-only: no transport, no keys, no gate, no Qt.
+add_executable(OpenAiModelListParser_tests
+    tests/Unit/OpenAiModelListParserTests.cpp
+)
+target_compile_features(OpenAiModelListParser_tests PRIVATE cxx_std_20)
+target_link_libraries(OpenAiModelListParser_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(OpenAiModelListParser_tests)
+add_test(NAME OpenAiModelListParser_tests COMMAND OpenAiModelListParser_tests)
+set_tests_properties(OpenAiModelListParser_tests PROPERTIES TIMEOUT 120)
+
+# L1-3b: catalog/credential services with the one configuration gate, address rules, setCredentialReference, legacy address bytes.
+# Application-only with fake repositories and a fake credential store (no Qt, HTTP, SQL or OS keychain).
+add_executable(ProviderCatalogMutation_tests
+    tests/Unit/ProviderCatalogMutationTests.cpp
+)
+target_compile_features(ProviderCatalogMutation_tests PRIVATE cxx_std_20)
+target_link_libraries(ProviderCatalogMutation_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(ProviderCatalogMutation_tests)
+add_test(NAME ProviderCatalogMutation_tests COMMAND ProviderCatalogMutation_tests)
+set_tests_properties(ProviderCatalogMutation_tests PROPERTIES TIMEOUT 120)
+
+# L2-1: the owner's price declaration ("free") over the ten rates: cost calculation, catalog service single owner, in-memory port
+# interleavings, durable ledger marker, analytics history in both directions, Comparison snapshot boundary and the unchanged Follow-up
+# refusal. Application-only with in-memory repositories and scripted fake clients (no Qt, HTTP, SQL, owner database or live provider).
+add_executable(PriceDeclaration_tests
+    tests/Unit/PriceDeclarationTests.cpp
+)
+target_compile_features(PriceDeclaration_tests PRIVATE cxx_std_20)
+target_link_libraries(PriceDeclaration_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(PriceDeclaration_tests)
+add_test(NAME PriceDeclaration_tests COMMAND PriceDeclaration_tests)
+set_tests_properties(PriceDeclaration_tests PROPERTIES TIMEOUT 120)
+
+# L4-h A1: the per-model agent-tool admission as PURE policy (token v1 golden bytes, decision states, A->B->A) and the catalog service
+# command on an honest in-memory catalog. Application-only (no Qt, HTTP or SQL).
+add_executable(AgentToolAdmission_tests
+    tests/Unit/AgentToolAdmissionTests.cpp
+)
+target_compile_features(AgentToolAdmission_tests PRIVATE cxx_std_20)
+target_link_libraries(AgentToolAdmission_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(AgentToolAdmission_tests)
+add_test(NAME AgentToolAdmission_tests COMMAND AgentToolAdmission_tests)
+set_tests_properties(AgentToolAdmission_tests PROPERTIES TIMEOUT 120)
+
+# L4-h B1: the settlement of a provider turn that was admitted, handed to a session and failed - known usage counted once, an unknown one
+# recorded as a gap, a provably unsent one only releasing its slot - over the real shared budget guard and a scripted session.
+# Application-only (no Qt, HTTP or SQL).
+add_executable(FailedProviderTurnSettlement_tests
+    tests/Unit/FailedProviderTurnSettlementTests.cpp
+)
+target_compile_features(FailedProviderTurnSettlement_tests PRIVATE cxx_std_20)
+target_link_libraries(FailedProviderTurnSettlement_tests PRIVATE AIOrchestrator::Application)
+ai_orchestrator_configure_target(FailedProviderTurnSettlement_tests)
+add_test(NAME FailedProviderTurnSettlement_tests COMMAND FailedProviderTurnSettlement_tests)
+set_tests_properties(FailedProviderTurnSettlement_tests PROPERTIES TIMEOUT 120)
 
 add_executable(FollowUpPlanRequest_tests
     tests/Unit/FollowUpPlanRequestTests.cpp
@@ -662,6 +790,7 @@ add_library(AIOrchestrator_Persistence STATIC
     sourceFiles/infrastructure/sqlite/catalog/SqliteModelRepository.cpp
     sourceFiles/infrastructure/sqlite/catalog/SqliteProfileMapping.cpp
     sourceFiles/infrastructure/sqlite/catalog/SqliteProviderRepository.cpp
+    sourceFiles/infrastructure/sqlite/providers/SqliteLocalRequestLimitRepository.cpp
     sourceFiles/infrastructure/sqlite/conversations/SqliteChatMemoryRepository.cpp
     sourceFiles/infrastructure/sqlite/conversations/SqliteChatRepository.cpp
     sourceFiles/infrastructure/sqlite/conversations/SqliteProjectMemoryRepository.cpp
@@ -670,6 +799,10 @@ add_library(AIOrchestrator_Persistence STATIC
     sourceFiles/infrastructure/sqlite/conversations/SqliteCompactionIdentityCodec.cpp
     sourceFiles/infrastructure/sqlite/conversations/SqliteProjectMemoryCompactionIntentRepository.cpp
     sourceFiles/infrastructure/sqlite/SqliteCompactionIntentMigration.cpp
+    sourceFiles/infrastructure/sqlite/SqliteModelAgentAdmissionMigration.cpp
+    sourceFiles/infrastructure/sqlite/SqliteUnrecordedUsageMigration.cpp
+    sourceFiles/infrastructure/sqlite/SqlitePriceDeclarationMigration.cpp
+    sourceFiles/infrastructure/sqlite/SqliteLocalRequestLimitMigration.cpp
     sourceFiles/infrastructure/sqlite/execution/SqliteArtifactRepository.cpp
     sourceFiles/infrastructure/sqlite/execution/SqliteRunWarningRepository.cpp
     sourceFiles/infrastructure/sqlite/execution/SqliteManifestTaskExecutionRepository.cpp
@@ -775,16 +908,76 @@ if(AI_ORCHESTRATOR_BUILD_PERSISTENCE_TESTS)
         tests/Unit/SqliteCatalogRepositoryTests.cpp
     )
     target_compile_features(AIOrchestrator_SqliteCatalog_tests PRIVATE cxx_std_20)
+    # The schema test reads the persistence-private supported schema version.
+    target_include_directories(AIOrchestrator_SqliteCatalog_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
     target_link_libraries(AIOrchestrator_SqliteCatalog_tests
         PRIVATE AIOrchestrator::Persistence ${AIOrchestrator_Sqlite3_Target}
     )
     ai_orchestrator_configure_target(AIOrchestrator_SqliteCatalog_tests)
     add_test(NAME AIOrchestrator_SqliteCatalog_tests COMMAND AIOrchestrator_SqliteCatalog_tests)
 
+    # L4-h A1: schema step 76 (models.agent_tool_admission) on the tests' OWN temporary databases, the atomic grant/revoke, the
+    # byte-preserving read. The persistence-private schema/migration headers are a private include dir of this target only.
+    add_executable(SqliteModelAdmission_tests
+        tests/Unit/SqliteModelAdmissionTests.cpp
+    )
+    target_compile_features(SqliteModelAdmission_tests PRIVATE cxx_std_20)
+    target_include_directories(SqliteModelAdmission_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
+    target_link_libraries(SqliteModelAdmission_tests
+        PRIVATE AIOrchestrator::Persistence AIOrchestrator::Application ${AIOrchestrator_Sqlite3_Target}
+    )
+    ai_orchestrator_configure_target(SqliteModelAdmission_tests)
+    add_test(NAME SqliteModelAdmission_tests COMMAND SqliteModelAdmission_tests)
+
+    # L4-h B1: schema step 77 (model_executions.unrecorded_usage_turns) on the tests' OWN temporary databases, the Run usage JSON key and the
+    # service/in-memory/SQLite round trip of the gap counter. The persistence-private schema/migration headers are a private include dir
+    # of this target only.
+    add_executable(SqliteUnrecordedUsage_tests
+        tests/Unit/SqliteUnrecordedUsageTests.cpp
+    )
+    target_compile_features(SqliteUnrecordedUsage_tests PRIVATE cxx_std_20)
+    target_include_directories(SqliteUnrecordedUsage_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
+    target_link_libraries(SqliteUnrecordedUsage_tests
+        PRIVATE AIOrchestrator::Persistence AIOrchestrator::Application ${AIOrchestrator_Sqlite3_Target}
+    )
+    ai_orchestrator_configure_target(SqliteUnrecordedUsage_tests)
+    add_test(NAME SqliteUnrecordedUsage_tests COMMAND SqliteUnrecordedUsage_tests)
+
+    # L2-1: schema step 78 (models.price_declaration + model_executions.price_declaration) on the tests' OWN temporary databases, the
+    # atomic declaration write, the fail-closed read, the replay/foreign-column/rollback paths and the durable ledger marker. The
+    # persistence-private schema/migration headers are a private include dir of this target only.
+    add_executable(SqlitePriceDeclaration_tests
+        tests/Unit/SqlitePriceDeclarationTests.cpp
+    )
+    target_compile_features(SqlitePriceDeclaration_tests PRIVATE cxx_std_20)
+    target_include_directories(SqlitePriceDeclaration_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
+    target_link_libraries(SqlitePriceDeclaration_tests
+        PRIVATE AIOrchestrator::Persistence AIOrchestrator::Application ${AIOrchestrator_Sqlite3_Target}
+    )
+    ai_orchestrator_configure_target(SqlitePriceDeclaration_tests)
+    add_test(NAME SqlitePriceDeclaration_tests COMMAND SqlitePriceDeclaration_tests)
+
+    # P2-1: schema step 79 (local_request_limits) and its repository/service on the tests' OWN temporary databases: the exact table, the
+    # constraints, the replay of an exact own table, the refusal of a foreign or similar object, the rollback after the create, restart
+    # persistence, the serialized publication and the fail-closed policy. The persistence-private headers are a private include dir.
+    add_executable(LocalRequestLimitSqlite_tests
+        tests/Unit/LocalRequestLimitSqliteTests.cpp
+    )
+    target_compile_features(LocalRequestLimitSqlite_tests PRIVATE cxx_std_20)
+    target_include_directories(LocalRequestLimitSqlite_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
+    target_link_libraries(LocalRequestLimitSqlite_tests
+        PRIVATE AIOrchestrator::Persistence AIOrchestrator::Application ${AIOrchestrator_Sqlite3_Target}
+    )
+    ai_orchestrator_configure_target(LocalRequestLimitSqlite_tests)
+    add_test(NAME LocalRequestLimitSqlite_tests COMMAND LocalRequestLimitSqlite_tests)
+    set_tests_properties(LocalRequestLimitSqlite_tests PROPERTIES TIMEOUT 120)
+
     add_executable(AIOrchestrator_SqliteProjects_tests
         tests/Unit/SqliteProjectsRepositoryTests.cpp
     )
     target_compile_features(AIOrchestrator_SqliteProjects_tests PRIVATE cxx_std_20)
+    # The schema test reads the persistence-private supported schema version.
+    target_include_directories(AIOrchestrator_SqliteProjects_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
     target_link_libraries(AIOrchestrator_SqliteProjects_tests
         PRIVATE AIOrchestrator::Persistence ${AIOrchestrator_Sqlite3_Target}
     )
@@ -821,6 +1014,8 @@ if(AI_ORCHESTRATOR_BUILD_PERSISTENCE_TESTS)
         tests/Unit/SqlitePlanningRepositoryTests.cpp
     )
     target_compile_features(AIOrchestrator_SqlitePlanning_tests PRIVATE cxx_std_20)
+    # The shared repository contracts read the persistence-private supported schema version.
+    target_include_directories(AIOrchestrator_SqlitePlanning_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
     target_link_libraries(AIOrchestrator_SqlitePlanning_tests
         PRIVATE AIOrchestrator::Persistence ${AIOrchestrator_Sqlite3_Target}
     )
@@ -839,6 +1034,8 @@ endif()
 add_library(AIOrchestrator_BackendRuntime STATIC
     sourceFiles/backend/BackendRuntime.cpp
     sourceFiles/backend/StartupRecovery.cpp
+    # L1-4c: the model-discovery port of a build without real providers (fixed error); it has no transport dependency.
+    sourceFiles/backend/UnavailableModelDiscovery.cpp
 )
 add_library(AIOrchestrator::BackendRuntime ALIAS AIOrchestrator_BackendRuntime)
 
@@ -870,7 +1067,8 @@ if(AI_ORCHESTRATOR_BUILD_PERSISTENCE_TESTS)
     )
     target_compile_features(AIOrchestrator_BackendRuntime_tests PRIVATE cxx_std_20)
     # The fail-closed intent port is a runtime-private detail header (never an exported include path).
-    target_include_directories(AIOrchestrator_BackendRuntime_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/backend)
+    target_include_directories(AIOrchestrator_BackendRuntime_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/backend
+        ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
     target_link_libraries(AIOrchestrator_BackendRuntime_tests
         PRIVATE
             AIOrchestrator::BackendRuntime
@@ -1009,6 +1207,10 @@ target_link_libraries(AIOrchestrator_Runtime
         CURL::libcurl
 )
 ai_orchestrator_configure_target(AIOrchestrator_Runtime)
+if(WIN32)
+    # The loopback connect guard in the HTTP transport creates and closes sockets itself.
+    target_link_libraries(AIOrchestrator_Runtime PRIVATE ws2_32)
+endif()
 
 add_executable(${TARGET_NAME}
     sourceFiles/main.cpp
@@ -1121,6 +1323,17 @@ endif()
 enable_testing()
 add_test(NAME ${TARGET_NAME}_tests COMMAND ${TARGET_NAME}_tests)
 add_test(NAME AnthropicProviderRouting_tests COMMAND AnthropicProviderRouting_tests)
+
+# L3-a: the OpenAI-compatible Chat Completions adapter (request bytes, parser matrix, typed failures, cancellation) over a FAKE
+# IHttpClient. Links the provider runtime only; no network, no socket, no GUI.
+add_executable(OpenAICompatibleChatProvider_tests
+    tests/Unit/OpenAICompatibleChatProviderTests.cpp
+)
+target_compile_features(OpenAICompatibleChatProvider_tests PRIVATE cxx_std_20)
+target_link_libraries(OpenAICompatibleChatProvider_tests PRIVATE AIOrchestrator::Runtime)
+ai_orchestrator_configure_target(OpenAICompatibleChatProvider_tests)
+add_test(NAME OpenAICompatibleChatProvider_tests COMMAND OpenAICompatibleChatProvider_tests)
+set_tests_properties(OpenAICompatibleChatProvider_tests PROPERTIES TIMEOUT 120)
 
 endif()
 
@@ -1246,6 +1459,13 @@ if(AI_ORCHESTRATOR_BUILD_REAL_PROVIDERS)
     endif()
 
     target_sources(AIOrchestrator_BackendRuntime PRIVATE sourceFiles/backend/RealProviderClientFactory.cpp)
+    # L1-4b: the model-list discovery adapter. It depends on the IHttpClient PORT only (no curl type); the HTTP
+    # implementation is supplied by whoever composes it. L1-4c: BackendRuntime composes it (BackendRuntime::modelDiscovery()) with
+    # its own catalog, credential store and an HttpClient; a build without this option gets UnavailableModelDiscovery instead.
+    target_sources(AIOrchestrator_BackendRuntime PRIVATE
+        sourceFiles/backend/RealModelDiscovery.cpp
+        sourceFiles/backend/detail/ModelDiscoveryResponse.cpp
+    )
     # PRIVATE: CURL must never become part of BackendRuntime's public link
     # interface or leak into a caller that only wants Application+Persistence.
     target_link_libraries(AIOrchestrator_BackendRuntime PRIVATE AIOrchestrator::Runtime)
@@ -1262,6 +1482,85 @@ if(AI_ORCHESTRATOR_BUILD_REAL_PROVIDERS)
     ai_orchestrator_configure_target(RealProviderClientFactory_tests)
     add_test(NAME RealProviderClientFactory_tests COMMAND RealProviderClientFactory_tests)
 
+    # L1-4b: snapshot capture, admission, the single request and the response classification with fakes (repository,
+    # credential store, IHttpClient). No network.
+    add_executable(ModelDiscovery_tests
+        tests/Unit/ModelDiscoveryTests.cpp
+    )
+    target_compile_features(ModelDiscovery_tests PRIVATE cxx_std_20)
+    target_include_directories(ModelDiscovery_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/backend)
+    target_link_libraries(ModelDiscovery_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application)
+    ai_orchestrator_configure_target(ModelDiscovery_tests)
+    add_test(NAME ModelDiscovery_tests COMMAND ModelDiscovery_tests)
+    set_tests_properties(ModelDiscovery_tests PROPERTIES TIMEOUT 120)
+
+    # L1-4b: the adapter composed with the PRODUCT HttpClient against this test's own loopback listeners (Winsock; the
+    # target exists on Windows only). No Ollama, no external address.
+    if(WIN32 AND TARGET AIOrchestrator_Runtime)
+        add_executable(ModelDiscoveryLoopback_tests
+            tests/Unit/ModelDiscoveryLoopbackTests.cpp
+        )
+        target_compile_features(ModelDiscoveryLoopback_tests PRIVATE cxx_std_20)
+        target_include_directories(ModelDiscoveryLoopback_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles
+            ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/backend)
+        target_link_libraries(ModelDiscoveryLoopback_tests PRIVATE
+            AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Runtime)
+        ai_orchestrator_configure_target(ModelDiscoveryLoopback_tests)
+        add_test(NAME ModelDiscoveryLoopback_tests COMMAND ModelDiscoveryLoopback_tests)
+        set_tests_properties(ModelDiscoveryLoopback_tests PROPERTIES TIMEOUT 180)
+    endif()
+
+    # L1-4c: ONE request through BackendRuntime::modelDiscovery() of a real runtime (own temporary database) against this
+    # test's own loopback listener. Windows only (Winsock fixture): elsewhere the target does not exist, it is never an empty pass.
+    if(WIN32 AND AI_ORCHESTRATOR_BUILD_PERSISTENCE_TESTS)
+        add_executable(ModelDiscoveryRuntimeLoopback_tests
+            tests/Unit/ModelDiscoveryRuntimeLoopbackTests.cpp
+        )
+        target_compile_features(ModelDiscoveryRuntimeLoopback_tests PRIVATE cxx_std_20)
+        target_link_libraries(ModelDiscoveryRuntimeLoopback_tests PRIVATE
+            AIOrchestrator::BackendRuntime AIOrchestrator::Application ws2_32)
+        ai_orchestrator_configure_target(ModelDiscoveryRuntimeLoopback_tests)
+        add_test(NAME ModelDiscoveryRuntimeLoopback_tests COMMAND ModelDiscoveryRuntimeLoopback_tests)
+        set_tests_properties(ModelDiscoveryRuntimeLoopback_tests PROPERTIES TIMEOUT 180)
+    endif()
+
+    # L3-a: the REAL ChatService + the product RealProviderClientFactory + the product HttpClient against this test's own loopback
+    # Winsock listener (127.0.0.1, OS-chosen port) over an isolated temporary SQLite database. Windows only: elsewhere the target
+    # does not exist, it is never an empty pass. No Ollama, no port 11434/11435, no owner profile, no OS credential store.
+    if(WIN32 AND AI_ORCHESTRATOR_BUILD_PERSISTENCE_TESTS)
+        add_executable(LocalChatLoopback_tests
+            tests/Unit/LocalChatLoopbackTests.cpp
+            tests/Unit/LocalChatLoopbackServer.cpp
+        )
+        target_compile_features(LocalChatLoopback_tests PRIVATE cxx_std_20)
+        target_link_libraries(LocalChatLoopback_tests PRIVATE
+            AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Persistence AIOrchestrator::Runtime ws2_32)
+        ai_orchestrator_configure_target(LocalChatLoopback_tests)
+        add_test(NAME LocalChatLoopback_tests COMMAND LocalChatLoopback_tests)
+        set_tests_properties(LocalChatLoopback_tests PROPERTIES TIMEOUT 240)
+    endif()
+
+endif()
+
+# L1-4c: the composition of the discovery port in BackendRuntime (accessor, ownership, the shared gate, the fixed error of a build
+# without real providers). The same source runs with the real adapter (AI_ORCHESTRATOR_BUILD_REAL_PROVIDERS ON) and without it; the
+# expectation comes from the build option through a PRIVATE definition of this target only (nothing is exported). No network and no
+# OS credential store; it does not need the HTTP runtime.
+if(AI_ORCHESTRATOR_BUILD_PERSISTENCE_TESTS AND TARGET AIOrchestrator_BackendRuntime)
+    add_executable(ModelDiscoveryRuntime_tests
+        tests/Unit/ModelDiscoveryRuntimeTests.cpp
+    )
+    target_compile_features(ModelDiscoveryRuntime_tests PRIVATE cxx_std_20)
+    target_link_libraries(ModelDiscoveryRuntime_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application)
+    if(AI_ORCHESTRATOR_BUILD_REAL_PROVIDERS)
+        target_compile_definitions(ModelDiscoveryRuntime_tests PRIVATE AIO_TEST_EXPECT_REAL_PROVIDERS=1)
+    else()
+        target_compile_definitions(ModelDiscoveryRuntime_tests PRIVATE AIO_TEST_EXPECT_REAL_PROVIDERS=0)
+    endif()
+    ai_orchestrator_configure_target(ModelDiscoveryRuntime_tests)
+    add_test(NAME ModelDiscoveryRuntime_tests COMMAND ModelDiscoveryRuntime_tests)
+    set_tests_properties(ModelDiscoveryRuntime_tests PROPERTIES TIMEOUT 120)
 endif()
 
 # Pure contract of the real-provider translation seam. It has no CURL or
@@ -1302,11 +1601,118 @@ if(AI_ORCHESTRATOR_BUILD_REAL_AGENT_SESSIONS)
     target_sources(AIOrchestrator_BackendRuntime PRIVATE
         sourceFiles/providers/OpenAIAgentSession.cpp
         sourceFiles/providers/AnthropicAgentSession.cpp
+        sourceFiles/providers/OpenAICompatibleAgentCodec.cpp
+        sourceFiles/providers/OpenAICompatibleAgentSession.cpp
         sourceFiles/providers/RealProviderAgentSessionFactory.cpp
+        sourceFiles/providers/ModelAdmittingAgentSessionFactory.cpp
+        sourceFiles/providers/PinnedAgentSession.cpp
+        sourceFiles/providers/ToolArgumentValidation.cpp
     )
     # PRIVATE: CURL must never become part of BackendRuntime's public link interface.
     target_link_libraries(AIOrchestrator_BackendRuntime PRIVATE AIOrchestrator::Runtime)
     target_compile_definitions(AIOrchestrator_BackendRuntime PRIVATE AI_ORCHESTRATOR_HAVE_REAL_AGENT_SESSIONS=1)
+
+    # L4-b (F): the production RealProviderAgentSessionFactory for the local / openai_compatible kinds (resolution, address and key rules,
+    # refusals) with an in-memory repository and a counting credential store. No network: only requests that never leave the process.
+    add_executable(RealProviderAgentSessionFactory_tests
+        tests/Unit/RealProviderAgentSessionFactoryTests.cpp
+    )
+    target_compile_features(RealProviderAgentSessionFactory_tests PRIVATE cxx_std_20)
+    target_link_libraries(RealProviderAgentSessionFactory_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application)
+    ai_orchestrator_configure_target(RealProviderAgentSessionFactory_tests)
+    add_test(NAME RealProviderAgentSessionFactory_tests COMMAND RealProviderAgentSessionFactory_tests)
+    set_tests_properties(RealProviderAgentSessionFactory_tests PROPERTIES TIMEOUT 120)
+
+    # P2-1: the request-slot registry, the slot-gated HTTP decorator, the B1 consequence in the compatible session, the chat provider and the
+    # two real factories over a controllable fake IHttpClient (latches, no sleeps, no network, no database). Every blocking case has an
+    # explicit cancel or release and joins its threads; the CTest TIMEOUT below is the outer bound only.
+    add_executable(RequestSlotRegistry_tests
+        tests/Unit/RequestSlotRegistryTests.cpp
+    )
+    target_compile_features(RequestSlotRegistry_tests PRIVATE cxx_std_20)
+    target_link_libraries(RequestSlotRegistry_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(RequestSlotRegistry_tests)
+    add_test(NAME RequestSlotRegistry_tests COMMAND RequestSlotRegistry_tests)
+    set_tests_properties(RequestSlotRegistry_tests PROPERTIES TIMEOUT 120)
+
+    # L4-h A2: the per-model agent-tool admission enforcement (ModelAdmittingAgentSessionFactory + PinnedAgentSession) over the real in-memory
+    # catalog and service of A1 and a controlled inner factory/session. No file, HTTP, OS credential store or Qt; its own main.
+    add_executable(ModelAgentAdmission_tests
+        tests/Unit/ModelAgentAdmissionTests.cpp
+    )
+    target_compile_features(ModelAgentAdmission_tests PRIVATE cxx_std_20)
+    target_link_libraries(ModelAgentAdmission_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application)
+    ai_orchestrator_configure_target(ModelAgentAdmission_tests)
+    add_test(NAME ModelAgentAdmission_tests COMMAND ModelAgentAdmission_tests)
+    set_tests_properties(ModelAgentAdmission_tests PROPERTIES TIMEOUT 120)
+
+    # L4-d: the explicit ValidateInApplication schema policy of the compatible session and of the production factory over a counting fake
+    # IHttpClient (no socket, no file system, no database). The REAL product tool definitions are only built in memory. BackendRuntime
+    # carries the session, the codec, the validator and the factory; Runtime only supplies the JSON header the test itself uses.
+    add_executable(OpenAICompatibleValidatedSession_tests
+        tests/Unit/OpenAICompatibleValidatedSessionTests.cpp
+    )
+    target_compile_features(OpenAICompatibleValidatedSession_tests PRIVATE cxx_std_20)
+    target_link_libraries(OpenAICompatibleValidatedSession_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(OpenAICompatibleValidatedSession_tests)
+    add_test(NAME OpenAICompatibleValidatedSession_tests COMMAND OpenAICompatibleValidatedSession_tests)
+    set_tests_properties(OpenAICompatibleValidatedSession_tests PROPERTIES TIMEOUT 120)
+
+    # L4-c: the pure, bounded tool-argument validator against literal cases AND the REAL product schemas (default read-only ToolRegistry,
+    # propose/verification/no-change/scope/diagnostic definitions, the Planner terminals and the draft schema, single and roster), which are
+    # only built in memory. Compiles the validator directly like the session test targets (no BackendRuntime linkage); plain C++20, no Qt,
+    # no HTTP, no SQLite, no temporary directories. It does not wire the validator into any session, factory or Run.
+    add_executable(ToolArgumentValidation_tests
+        sourceFiles/providers/ToolArgumentValidation.cpp
+        tests/Unit/ToolArgumentValidationTests.cpp
+    )
+    target_compile_features(ToolArgumentValidation_tests PRIVATE cxx_std_20)
+    target_link_libraries(ToolArgumentValidation_tests PRIVATE AIOrchestrator::Runtime AIOrchestrator::Application)
+    ai_orchestrator_configure_target(ToolArgumentValidation_tests)
+    add_test(NAME ToolArgumentValidation_tests COMMAND ToolArgumentValidation_tests)
+    set_tests_properties(ToolArgumentValidation_tests PROPERTIES TIMEOUT 120)
+
+    # D3-1: the pure request-size advisory (byte-count estimator, the Unknown/WindowUnknown/Within/Near/Exceeds states, the report line and
+    # the per-session accumulator) over literal numbers. Plain C++20: no session, HTTP, Qt, SQLite or temporary file.
+    add_executable(AgentRequestSizeAdvisory_tests
+        tests/Unit/AgentRequestSizeAdvisoryTests.cpp
+    )
+    target_compile_features(AgentRequestSizeAdvisory_tests PRIVATE cxx_std_20)
+    target_link_libraries(AgentRequestSizeAdvisory_tests PRIVATE AIOrchestrator::Application AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(AgentRequestSizeAdvisory_tests)
+    add_test(NAME AgentRequestSizeAdvisory_tests COMMAND AgentRequestSizeAdvisory_tests)
+    set_tests_properties(AgentRequestSizeAdvisory_tests PROPERTIES TIMEOUT 120)
+
+    # L4-b (L): the REAL AgentToolTurnLoopRunner + AgentToolExecutionService + FilesystemWorkspaceToolExecutor + the production session
+    # factory + the product HttpClient against this test's own Winsock loopback stand (the accepted LocalChatLoopbackServer, compiled in).
+    # Windows only: elsewhere the target does not exist, it is never an empty pass.
+    if(WIN32)
+        add_executable(LocalAgentTurnLoopLoopback_tests
+            tests/Unit/LocalAgentTurnLoopLoopbackTests.cpp
+            tests/Unit/LocalChatLoopbackServer.cpp
+        )
+        target_compile_features(LocalAgentTurnLoopLoopback_tests PRIVATE cxx_std_20)
+        target_link_libraries(LocalAgentTurnLoopLoopback_tests PRIVATE
+            AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Persistence AIOrchestrator::Runtime ws2_32)
+        ai_orchestrator_configure_target(LocalAgentTurnLoopLoopback_tests)
+        add_test(NAME LocalAgentTurnLoopLoopback_tests COMMAND LocalAgentTurnLoopLoopback_tests)
+        set_tests_properties(LocalAgentTurnLoopLoopback_tests PROPERTIES TIMEOUT 240)
+
+        # P2-1: the REAL BackendRuntime on its own temporary SQLite database: the real LocalRequestLimitService sets a limit, the real
+        # agentSessionFactory and the real ChatService (through the runtime's production client factory) share ONE request queue against
+        # this test's own Winsock loopback listener (an OS-chosen port). No Ollama, no port 11434/11435, no owner profile or database.
+        add_executable(LocalRequestLimitRuntime_tests
+            tests/Unit/LocalRequestLimitRuntimeTests.cpp
+            tests/Unit/LocalChatLoopbackServer.cpp
+        )
+        target_compile_features(LocalRequestLimitRuntime_tests PRIVATE cxx_std_20)
+        target_include_directories(LocalRequestLimitRuntime_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles/infrastructure/sqlite)
+        target_link_libraries(LocalRequestLimitRuntime_tests PRIVATE
+            AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Persistence AIOrchestrator::Runtime ${AIOrchestrator_Sqlite3_Target} ws2_32)
+        ai_orchestrator_configure_target(LocalRequestLimitRuntime_tests)
+        add_test(NAME LocalRequestLimitRuntime_tests COMMAND LocalRequestLimitRuntime_tests)
+        set_tests_properties(LocalRequestLimitRuntime_tests PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 
 if(AI_ORCHESTRATOR_BUILD_RUNTIME)
@@ -1331,6 +1737,25 @@ target_link_libraries(AIOrchestrator_AgentSession_tests
 ai_orchestrator_configure_target(AIOrchestrator_AgentSession_tests)
 add_test(NAME AIOrchestrator_AgentSession_tests COMMAND AIOrchestrator_AgentSession_tests)
 
+# L4-a: the OpenAI-compatible (Chat Completions) agent session over a scripted fake IHttpClient. Compiles its two implementation
+# files directly like the target above (no BackendRuntime linkage, no Runtime -> Application dependency); plain C++20, no network,
+# no Qt, no SQLite. The product session factory does not route to it yet.
+add_executable(OpenAICompatibleAgentSession_tests
+    sourceFiles/providers/OpenAICompatibleAgentCodec.cpp
+    sourceFiles/providers/OpenAICompatibleAgentSession.cpp
+    sourceFiles/providers/ToolArgumentValidation.cpp
+    tests/Unit/OpenAICompatibleAgentSessionTests.cpp
+)
+target_compile_features(OpenAICompatibleAgentSession_tests PRIVATE cxx_std_20)
+target_link_libraries(OpenAICompatibleAgentSession_tests
+    PRIVATE
+        AIOrchestrator::Runtime
+        AIOrchestrator::Application
+)
+ai_orchestrator_configure_target(OpenAICompatibleAgentSession_tests)
+add_test(NAME OpenAICompatibleAgentSession_tests COMMAND OpenAICompatibleAgentSession_tests)
+set_tests_properties(OpenAICompatibleAgentSession_tests PROPERTIES TIMEOUT 120)
+
 # Manual smoke test: real network calls. Not part of CTest.
 # Only builds when AI_ORCHESTRATOR_BUILD_RUNTIME is ON.
 add_executable(AgentSessionSmokeTest
@@ -1349,5 +1774,30 @@ ai_orchestrator_configure_target(AgentSessionSmokeTest)
 if(MINGW)
     target_link_options(AIOrchestrator_AgentSession_tests PRIVATE -static)
     target_link_options(AgentSessionSmokeTest PRIVATE -static)
+endif()
+# Product HttpClient + libcurl composition tests (loopback connect guard, proxy switch, typed failures, retry control).
+# They use the tests' own loopback listeners and the private test seams of sourceFiles/http/detail; Winsock only,
+# so the target exists on Windows only (no no-op stand-in on other platforms).
+if(WIN32)
+    add_executable(HttpClientLoopbackPolicy_tests
+        tests/Unit/HttpClientLoopbackPolicyTests.cpp
+    )
+    target_compile_features(HttpClientLoopbackPolicy_tests PRIVATE cxx_std_20)
+    target_include_directories(HttpClientLoopbackPolicy_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles)
+    target_link_libraries(HttpClientLoopbackPolicy_tests PRIVATE AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(HttpClientLoopbackPolicy_tests)
+    add_test(NAME HttpClientLoopbackPolicy_tests COMMAND HttpClientLoopbackPolicy_tests)
+    set_tests_properties(HttpClientLoopbackPolicy_tests PROPERTIES TIMEOUT 180)
+
+    # Response body limit (T3): receiver arithmetic, real framing/abort scenarios, retry interaction.
+    add_executable(HttpClientResponseLimit_tests
+        tests/Unit/HttpClientResponseLimitTests.cpp
+    )
+    target_compile_features(HttpClientResponseLimit_tests PRIVATE cxx_std_20)
+    target_include_directories(HttpClientResponseLimit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sourceFiles)
+    target_link_libraries(HttpClientResponseLimit_tests PRIVATE AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(HttpClientResponseLimit_tests)
+    add_test(NAME HttpClientResponseLimit_tests COMMAND HttpClientResponseLimit_tests)
+    set_tests_properties(HttpClientResponseLimit_tests PROPERTIES TIMEOUT 180)
 endif()
 endif() # AI_ORCHESTRATOR_BUILD_RUNTIME (agent session tests block)

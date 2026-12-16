@@ -20,7 +20,10 @@
 #include <ai/ui/ProjectVerificationSetupController.hpp>
 #include <ai/ui/PromptWorkshopController.hpp>
 #include <ai/ui/TaskController.hpp>
+#include <ai/ui/ProviderAddressAdvisor.hpp>
 #include <ai/ui/ProviderCatalogController.hpp>
+#include <ai/ui/ProviderConnectionController.hpp>
+#include <ai/ui/ProviderModelBrowser.hpp>
 #include <ai/ui/RunController.hpp>
 #include <ai/ui/RunDraftController.hpp>
 #include <ai/ui/SettingsController.hpp>
@@ -31,6 +34,9 @@
 
 #include <filesystem>
 #include <memory>
+
+// P2-2: only a pointer is held here, so the full definition is not needed by every file that includes this header (see ~BackendBridge).
+class LocalRequestLimitController;
 
 /**
  * Thin Qt adapter and the only root object injected into QML.
@@ -54,9 +60,19 @@ class BackendBridge final : public QObject
     Q_PROPERTY(QObject* runs READ runs CONSTANT)
     Q_PROPERTY(QObject* workspace READ workspace CONSTANT)
     Q_PROPERTY(QObject* providerCatalog READ providerCatalog CONSTANT)
+    // L4-h C1: the immutable readiness of the runtime composition for local agent runs, read from the runtime (production config: false).
+    Q_PROPERTY(bool agentAdmissionAvailable READ agentAdmissionAvailable CONSTANT)
     Q_PROPERTY(QObject* executionProfiles READ executionProfiles CONSTANT)
     Q_PROPERTY(QObject* runDrafts READ runDrafts CONSTANT)
     Q_PROPERTY(QObject* credentials READ credentials CONSTANT)
+    // L1-5c: the connection check of a provider (always present, also when storage is unavailable; never created lazily).
+    Q_PROPERTY(QObject* providerConnection READ providerConnection CONSTANT)
+    // L1-6b: the read-only model browser of the connection check (always present, also when storage is unavailable; never created lazily).
+    Q_PROPERTY(QObject* providerModels READ providerModels CONSTANT)
+    // L1-6c: the stateless address hint of the provider form (always present, also when storage is unavailable; never created lazily).
+    Q_PROPERTY(QObject* providerAddress READ providerAddress CONSTANT)
+    // P2-2: the owner's control of the limit of simultaneous local requests (always present, also when storage is unavailable; never created lazily).
+    Q_PROPERTY(QObject* localRequestLimits READ localRequestLimits CONSTANT)
     Q_PROPERTY(QObject* chats READ chats CONSTANT)
     Q_PROPERTY(QObject* executionAnalytics READ executionAnalytics CONSTANT)
     // A1-min: the project cost estimate (execution ledger + stored memory compactions). executionAnalytics stays as it was.
@@ -88,6 +104,13 @@ public:
     // can only ever mean the constructor above; the constructors above pass no gate.
     BackendBridge(const QString& databasePathOverride,
         std::shared_ptr<ai::application::IMockWorkflowGate> mockWorkflowGate, QObject* parent);
+    // TEST-ONLY composition (L1-5c): the same wiring, but the connection controller is built over `discoveryOverride` instead of the
+    // runtime's own discovery port, so that a test can drive the REAL bridge (catalog/credential controllers, signals, shutdown)
+    // with a controllable fake and without any network or OS credential store. It changes nothing else: the runtime, its factories,
+    // its credential store and its catalog are untouched. The fake MUST outlive the bridge. No product code uses this constructor.
+    BackendBridge(const QString& databasePathOverride, ai::application::IModelDiscovery& discoveryOverride, QObject* parent);
+    // Out of line: it destroys a std::unique_ptr of a type that is only forward-declared here (P2-2). The destruction order is unchanged.
+    ~BackendBridge() override;
 
     [[nodiscard]] QString status() const;
     [[nodiscard]] QString applicationVersion() const;
@@ -101,6 +124,10 @@ public:
     [[nodiscard]] QObject* executionProfiles() noexcept;
     [[nodiscard]] QObject* runDrafts() noexcept;
     [[nodiscard]] QObject* credentials() noexcept;
+    [[nodiscard]] QObject* providerConnection() noexcept;
+    [[nodiscard]] QObject* providerModels() noexcept;
+    [[nodiscard]] QObject* providerAddress() noexcept;
+    [[nodiscard]] QObject* localRequestLimits() noexcept;
     [[nodiscard]] QObject* chats() noexcept;
     [[nodiscard]] QObject* executionAnalytics() noexcept;
     [[nodiscard]] QObject* projectCost() noexcept;
@@ -124,9 +151,15 @@ public:
     [[nodiscard]] RunController& runController() noexcept;
     [[nodiscard]] WorkspaceContextController& workspaceContextController() noexcept;
     [[nodiscard]] ProviderCatalogController& providerCatalogController() noexcept;
+    [[nodiscard]] bool agentAdmissionAvailable() const noexcept;
     [[nodiscard]] ExecutionProfileController& executionProfileController() noexcept;
     [[nodiscard]] RunDraftController& runDraftController() noexcept;
     [[nodiscard]] CredentialController& credentialController() noexcept;
+    [[nodiscard]] ProviderConnectionController& providerConnectionController() noexcept;
+    [[nodiscard]] ProviderModelBrowser& providerModelBrowser() noexcept;
+    [[nodiscard]] ProviderAddressAdvisor& providerAddressAdvisor() noexcept;
+    // Needs <ai/ui/LocalRequestLimitController.hpp> in the caller (only a forward declaration is visible here).
+    [[nodiscard]] LocalRequestLimitController& localRequestLimitController() noexcept;
     [[nodiscard]] ChatController& chatController() noexcept;
     [[nodiscard]] ExecutionAnalyticsController& executionAnalyticsController() noexcept;
     [[nodiscard]] ProjectCostController& projectCostController() noexcept;
@@ -147,6 +180,10 @@ public:
     [[nodiscard]] bool storageAvailable() const noexcept;
 
 private:
+    // The one real constructor; `discoveryOverride` is null in every product composition.
+    BackendBridge(const QString& databasePathOverride, std::shared_ptr<ai::application::IMockWorkflowGate> mockWorkflowGate,
+        ai::application::IModelDiscovery* discoveryOverride, QObject* parent);
+
     [[nodiscard]] static std::filesystem::path resolveDatabasePath(const QString& databasePathOverride);
 
     // Runtime is declared before the controllers and therefore destroyed
@@ -207,6 +244,20 @@ private:
     std::unique_ptr<ProjectCostController> projectCostController_;
     // B3-III: heap-owned (BackendBridge is stack-size sensitive); holds a COPY of the startup report, no service and no port.
     std::unique_ptr<CompactionIntentRecoveryController> compactionIntentRecoveryController_;
+    // L1-5c: heap-owned like the controllers above (BackendBridge is stack-layout sensitive). Holds NON-OWNING references to the
+    // runtime's discovery port and catalog, declared after runtime_ (and after the catalog/credential controllers whose signals it
+    // listens to), so it is destroyed - its timer stopped and its worker stopped and joined - before any of them.
+    std::unique_ptr<ProviderConnectionController> providerConnectionController_;
+    // L1-6b: heap-owned like the controller above. Holds NON-OWNING references to providerConnectionController_ and to the runtime's
+    // catalog, owns no thread and no timer, and is declared after both, so it is destroyed before either of them.
+    std::unique_ptr<ProviderModelBrowser> providerModelBrowser_;
+    // L1-6c: heap-owned like the objects above. STATELESS: no dependency on any other member, no connect, no thread, no timer; declared
+    // after the browser only to keep one fixed order. Created always (also when storage is unavailable).
+    std::unique_ptr<ProviderAddressAdvisor> providerAddressAdvisor_;
+    // P2-2: heap-owned like the objects above (BackendBridge is stack-layout sensitive). Holds NON-OWNING references to the runtime's
+    // LocalRequestLimitService / ProviderCatalogService and a reader of the runtime's request queue; declared after runtime_, so it is
+    // destroyed before them. No thread, no timer, no network. Always created (also when storage is unavailable).
+    std::unique_ptr<LocalRequestLimitController> localRequestLimitController_;
     TaskController taskController_;
     RunController runController_;
 };

@@ -38,6 +38,13 @@ QVariantMap aggregateMap(const ProjectCostAggregate& aggregate)
     map.insert(QStringLiteral("compactionNoneCount"), count(aggregate.compactionNoneCount()));
     map.insert(QStringLiteral("pricingEvidenceCount"), count(aggregate.pricingEvidenceCount()));
     map.insert(QStringLiteral("incompletePriceCount"), count(aggregate.incompletePriceCount()));
+    // L4-h B2: the usage gap of the ledger and the combined incompleteness (price OR gap), kept apart from the price-only count above.
+    map.insert(QStringLiteral("incompleteCostCount"), count(aggregate.incompleteCostCount()));
+    map.insert(QStringLiteral("usageIncomplete"), aggregate.usageIncomplete());
+    map.insert(QStringLiteral("unrecordedUsageExecutionCount"), count(aggregate.unrecordedUsageExecutionCount()));
+    map.insert(QStringLiteral("unrecordedUsageTurns"), count(aggregate.unrecordedUsageTurns()));
+    // A counter stopped at its ceiling: metadata about the counters, apart from the gap and from the price.
+    map.insert(QStringLiteral("usageCountersSaturated"), aggregate.usageCountersSaturated());
     map.insert(QStringLiteral("inputTokens"), count(aggregate.inputTokens()));
     map.insert(QStringLiteral("outputTokens"), count(aggregate.outputTokens()));
     map.insert(QStringLiteral("ledgerAverageLatencyMs"), count(aggregate.ledgerAverageLatencyMs()));

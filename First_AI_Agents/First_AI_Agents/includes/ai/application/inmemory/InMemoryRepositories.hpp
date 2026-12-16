@@ -144,6 +144,13 @@ private:
 
 class InMemoryModelRepository final : public IModelRepository {
 public:
+    InMemoryModelRepository() = default;
+    // L4-h A1: the explicit dependency grantAgentToolAdmission needs to check the provider's kind and address. `providers` is not
+    // owned and must outlive this repository. Without it grantAgentToolAdmission answers "agent_admission.unsupported" (it never
+    // pretends to have checked a provider); revokeAgentToolAdmission needs no provider. Lock order: this repository's mutex, then the
+    // provider repository's own (a provider repository never takes this one).
+    explicit InMemoryModelRepository(const IProviderRepository& providers);
+
     common::Result<Model> insert(Model model) override;
     common::Result<Model> update(Model model) override;
     [[nodiscard]] common::Result<std::optional<Model>> findById(const ModelId& id) const override;
@@ -151,10 +158,14 @@ public:
         const std::optional<ProviderId>& providerId = std::nullopt) const override;
     common::Result<void> setDefaultModel(const ProviderId& providerId, const ModelId& modelId) override;
     common::Result<void> remove(const ModelId& id) override;
+    common::Result<void> grantAgentToolAdmission(const AgentToolAdmissionGrant& grant) override;
+    common::Result<void> revokeAgentToolAdmission(const ModelId& id) override;
+    common::Result<void> setPriceDeclaration(const ModelId& id, ModelPriceDeclaration declaration) override;
 
 private:
     mutable std::mutex mutex_;
     std::unordered_map<ModelId, Model> models_;
+    const IProviderRepository* providers_ {nullptr};
 };
 
 class InMemoryExecutionProfileRepository final : public IExecutionProfileRepository {

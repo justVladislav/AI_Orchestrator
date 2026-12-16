@@ -42,6 +42,14 @@ public:
         const application::ProviderId& providerId,
         const application::ModelId& modelId) override;
     common::Result<void> remove(const application::ModelId& id) override;
+    // L4-h A1: the only writers of models.agent_tool_admission. grant is ONE conditional UPDATE (id, provider_id, api_model_id and
+    // EXISTS(provider id, kind, raw base_url)); a result of zero rows is told apart as "model.not_found" or "agent_admission.conflict".
+    common::Result<void> grantAgentToolAdmission(const application::AgentToolAdmissionGrant& grant) override;
+    common::Result<void> revokeAgentToolAdmission(const application::ModelId& id) override;
+    // L2-1: the only writer of models.price_declaration. ExplicitFree is ONE conditional UPDATE (id AND the ten rates are still zero), so
+    // a rate written between an earlier read and this write can never be declared free; the column CHECK is the backstop.
+    common::Result<void> setPriceDeclaration(
+        const application::ModelId& id, application::ModelPriceDeclaration declaration) override;
 
 private:
     std::shared_ptr<SqliteDatabase> database_;

@@ -32,6 +32,13 @@ bool ExecutionAnalyticsController::priceIncomplete() const noexcept
     return state == ai::application::ExecutionPriceState::Partial
         || state == ai::application::ExecutionPriceState::Unknown;
 }
+bool ExecutionAnalyticsController::usageIncomplete() const noexcept { return totals_.usageIncomplete(); }
+qulonglong ExecutionAnalyticsController::unrecordedUsageExecutionCount() const noexcept
+{
+    return totals_.unrecordedUsageExecutionCount;
+}
+qulonglong ExecutionAnalyticsController::unrecordedUsageTurns() const noexcept { return totals_.unrecordedUsageTurns; }
+bool ExecutionAnalyticsController::usageCountersSaturated() const noexcept { return totals_.usageCountersSaturated; }
 qulonglong ExecutionAnalyticsController::averageLatencyMs() const noexcept { return totals_.averageLatencyMs; }
 
 bool ExecutionAnalyticsController::refreshProject(const QString& projectId)

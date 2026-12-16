@@ -59,6 +59,10 @@ QVariant ProviderExecutionAnalyticsModel::data(const QModelIndex& index, int rol
     case PriceIncompleteRole: return priceIncomplete(totals);
     case CostShareRole: return shares_[static_cast<std::size_t>(index.row())];
     case ShareBasisRole: return shareBasis_;
+    case UsageIncompleteRole: return totals.usageIncomplete();
+    case UnrecordedUsageExecutionCountRole: return QVariant::fromValue<qulonglong>(totals.unrecordedUsageExecutionCount);
+    case UnrecordedUsageTurnsRole: return QVariant::fromValue<qulonglong>(totals.unrecordedUsageTurns);
+    case UsageCountersSaturatedRole: return totals.usageCountersSaturated;
     case ModelsRole: {
         QVariantList models;
         models.reserve(static_cast<qsizetype>(row.aggregate.models.size()));
@@ -80,6 +84,12 @@ QVariant ProviderExecutionAnalyticsModel::data(const QModelIndex& index, int rol
                         QVariant::fromValue<qulonglong>(modelTotals.unknownPriceExecutionCount));
             item.insert(QStringLiteral("costText"), executionCostText(modelTotals));
             item.insert(QStringLiteral("priceIncomplete"), priceIncomplete(modelTotals));
+            item.insert(QStringLiteral("usageIncomplete"), modelTotals.usageIncomplete());
+            item.insert(QStringLiteral("unrecordedUsageExecutionCount"),
+                        QVariant::fromValue<qulonglong>(modelTotals.unrecordedUsageExecutionCount));
+            item.insert(QStringLiteral("unrecordedUsageTurns"),
+                        QVariant::fromValue<qulonglong>(modelTotals.unrecordedUsageTurns));
+            item.insert(QStringLiteral("usageCountersSaturated"), modelTotals.usageCountersSaturated);
             models.push_back(item);
         }
         return models;
@@ -106,7 +116,11 @@ QHash<int, QByteArray> ProviderExecutionAnalyticsModel::roleNames() const
         {CostTextRole, "costText"},
         {PriceIncompleteRole, "priceIncomplete"},
         {CostShareRole, "costShare"},
-        {ShareBasisRole, "shareBasis"}
+        {ShareBasisRole, "shareBasis"},
+        {UsageIncompleteRole, "usageIncomplete"},
+        {UnrecordedUsageExecutionCountRole, "unrecordedUsageExecutionCount"},
+        {UnrecordedUsageTurnsRole, "unrecordedUsageTurns"},
+        {UsageCountersSaturatedRole, "usageCountersSaturated"}
     };
 }
 

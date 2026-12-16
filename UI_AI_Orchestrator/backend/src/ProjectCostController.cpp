@@ -28,6 +28,11 @@ qulonglong ProjectCostController::compactionRecordCount() const noexcept { retur
 qulonglong ProjectCostController::compactionNoneCount() const noexcept { return totals_.compactionNoneCount(); }
 qulonglong ProjectCostController::pricingEvidenceCount() const noexcept { return totals_.pricingEvidenceCount(); }
 qulonglong ProjectCostController::incompletePriceCount() const noexcept { return totals_.incompletePriceCount(); }
+bool ProjectCostController::usageIncomplete() const noexcept { return totals_.usageIncomplete(); }
+qulonglong ProjectCostController::unrecordedUsageExecutionCount() const noexcept { return totals_.unrecordedUsageExecutionCount(); }
+qulonglong ProjectCostController::unrecordedUsageTurns() const noexcept { return totals_.unrecordedUsageTurns(); }
+qulonglong ProjectCostController::incompleteCostCount() const noexcept { return totals_.incompleteCostCount(); }
+bool ProjectCostController::usageCountersSaturated() const noexcept { return totals_.usageCountersSaturated(); }
 
 bool ProjectCostController::refreshProject(const QString& projectId)
 {

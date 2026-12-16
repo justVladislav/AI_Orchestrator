@@ -67,6 +67,16 @@ struct ModelExecution {
     std::uint64_t cacheCreationInputTokens {0};
     std::uint64_t cacheReadInputTokens {0};
     models::TokenUsage::CacheCreationDurationShare cacheCreationDuration;
+    // L4-h B1 (appended last): how many provider turns of this execution MAY have been paid for but returned no usable usage, so
+    // inputTokens/outputTokens above understate the real spend by an unknown amount. 0 means "no gap was recorded" - NOT a certificate that
+    // the usage of an older row is complete. Written by finishExecution from the agent loop's own counter; costPriceKnown stays a fact
+    // about PRICES only and is never reused to say anything about usage. Durable maximum INT64_MAX.
+    std::uint64_t unrecordedUsageTurns {0};
+    // L2-1 (appended last): the price declaration of the Model COPY this row was priced from when it finished. ExplicitFree is recorded
+    // only by a cost site that priced the row from a copy whose declaration was proven (provenPriceDeclaration); it makes the stored
+    // (costMicros, costPriceKnown) pair the durable answer, never repriced from today's catalog. Unspecified is every older row and
+    // every row priced without a declaration; it NEVER inherits today's live declaration of the model.
+    ModelPriceDeclaration priceDeclaration {ModelPriceDeclaration::Unspecified};
 };
 
 struct QualityEvaluation {

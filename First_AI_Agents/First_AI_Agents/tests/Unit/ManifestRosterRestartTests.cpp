@@ -46,6 +46,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -217,7 +218,13 @@ struct Process {
 
     Provider makeProvider(const char* name, const char* kind = "openai")
     {
-        const auto created = catalog.createProvider({name, kind, "https://example.invalid", true, std::nullopt});
+        // "local" and "openai_compatible" carry a configurable address that the catalog validates (loopback only);
+        // the fixed-endpoint kinds keep the old placeholder. Kinds are compared by value, not by pointer.
+        const std::string_view kindText {kind};
+        const char* baseUrl = (kindText == "local" || kindText == "openai_compatible")
+            ? "http://localhost:11434/v1"
+            : "https://example.invalid";
+        const auto created = catalog.createProvider({name, kind, baseUrl, true, std::nullopt});
         require(created.success(), "provider");
         return *catalog.findProvider(created.value()).value();
     }

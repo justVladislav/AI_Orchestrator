@@ -1098,6 +1098,46 @@ void testRosterViewProjectsPerMemberUsageAndTheExactPartition()
         "An unused worker has no executions - and no known price either");
 }
 
+// L4-h B2: the read model carries the usage gap of the Run rows into the view WITHOUT a code change of its own - the nested totals type
+// already travels whole. Literal fixture: ui-a2 (qml-worker) lost 2 turns, the integration call (the lead) lost 1.
+void testRosterViewCarriesAUsageGapIntoTheMemberAndRunTotals()
+{
+    InMemoryModelExecutionRepository executions;
+    std::vector<ModelExecution> rows {
+        usageRow("planner", 0, 1, "planner", ModelExecutionStatus::Completed, 1000, 500, 5000),
+        usageRow("ui-a1", 1, 1, "QML", ModelExecutionStatus::Failed, 100, 0, 1000),
+        usageRow("ui-a2", 1, 2, "QML", ModelExecutionStatus::Completed, 200, 50, 2000),
+        usageRow("ui2", 4, 1, "QML", ModelExecutionStatus::Completed, 300, 60, 3000),
+        usageRow("integration", 5, 1, "integration", ModelExecutionStatus::Completed, 400, 70, 4000)};
+    rows[2].unrecordedUsageTurns = 2;
+    rows[4].unrecordedUsageTurns = 1;
+    for (auto& value : rows) req(executions.insertExecution(std::move(value)).success(), "usage gap fixture");
+    Fixture fx;
+    ExecutionManifestReadModelService readModel(fx.manifests, fx.taskExecutions, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, &executions);
+    fx.seedRun("run-usage");
+    freezeUsageManifest(fx.manifests);
+
+    const auto result = readModel.viewForRun("run-usage");
+    req(result.success() && result.value().has_value(), "The gapped roster Run must project a view");
+    const auto& view = *result.value();
+    req(view.usageAvailable && view.usagePartitionExact && view.usageDiagnostics.empty(), "A gap does not break the partition");
+    req(view.usageRunTotal.unrecordedUsageExecutions == 2 && view.usageRunTotal.unrecordedUsageTurns == 3
+            && view.usageRunTotal.incompleteCostExecutions == 2 && view.usageRunTotal.usageIncomplete()
+            && view.usageRunTotal.unknownPriceExecutions == 0,
+        "The Run total carries the independent sum: 2 rows, 3 turns, no unset price");
+    const auto* lead = findMemberView(view, "architect");
+    const auto* qml = findMemberView(view, "qml-worker");
+    const auto* cpp = findMemberView(view, "cpp-worker");
+    req(lead && qml && cpp, "A member is missing");
+    req(qml->usage.unrecordedUsageExecutions == 1 && qml->usage.unrecordedUsageTurns == 2 && qml->usage.usageIncomplete()
+            && qml->usage.priceState() == ManifestUsagePriceState::Partial,
+        "The worker's own gap is in its member usage");
+    req(lead->usage.unrecordedUsageExecutions == 1 && lead->usage.unrecordedUsageTurns == 1 && lead->usage.usageIncomplete(),
+        "The lead's gap is its integration call");
+    req(!cpp->usage.usageIncomplete() && cpp->usage.unrecordedUsageTurns == 0, "An unused worker inherits nothing");
+}
+
 void testRosterViewReportsUnattributedRowsAsDebtWithoutLosingThem()
 {
     InMemoryModelExecutionRepository executions;
@@ -1244,6 +1284,7 @@ int runExecutionManifestReadModelServiceTests()
         testSingleAssignmentProjectionNamesTheImplicitAssignee();
         testManifestWithoutRoutingRecordProjectsNoRouting();
         testRosterViewProjectsPerMemberUsageAndTheExactPartition();
+        testRosterViewCarriesAUsageGapIntoTheMemberAndRunTotals();
         testRosterViewReportsUnattributedRowsAsDebtWithoutLosingThem();
         testUsageIsUnavailableWithoutTheRepositoryOrARoutingRecord();
         testAUsageReadFailureDegradesOnlyTheUsageSection();

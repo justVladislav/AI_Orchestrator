@@ -82,6 +82,35 @@ enum class ProviderAgentFinishReason {
 // Per-turn response
 // ---------------------------------------------------------------------------
 
+// L4-h B1: what the adapter KNOWS about whether one provider turn left this process. Unspecified is NOT proof of NotSent: it is the
+// default of every adapter that does not report this fact (the cloud adapters, old doubles) and means "keep the previous behaviour".
+enum class TurnDispatch {
+    Unspecified,
+    // The request provably never left this process (a refusal before the send, a stop before the send, a local turn allowance, a connection
+    // refused by the loopback-only policy). No token can have been spent.
+    NotSent,
+    // The request may have reached the server: from here on a turn can have been paid for even if nothing usable came back.
+    MaybeSent
+};
+
+// L4-h B1: the facts of ONE failed (or abandoned) turn, taken once through IProviderAgentSession::takeFailedTurnFacts(). Numbers and the
+// dispatch state only - never a payload, a key or a server message. reportedUsage is set only when the server's usage of THAT answer was
+// present and passed the strict check (an explicit 0/0 included); a malformed or missing usage is never turned into numbers.
+struct FailedTurnFacts {
+    TurnDispatch dispatch {TurnDispatch::Unspecified};
+    std::optional<models::TokenUsage> reportedUsage;
+};
+
+// D3-1: what the adapter KNOWS about the size of the ONE request body it prepared for a turn: the exact byte length of the body that was
+// handed to the transport and the zero-based index of that turn. Numbers only - never the body, a header, a key or a message. Not a token
+// count and not proof that the request was sent (that is TurnDispatch/FailedTurnFacts); available=false is the default of every adapter that
+// does not report it and means "no fact", never "0 bytes".
+struct RequestSizeFacts {
+    bool available {false};
+    std::uint64_t bodyBytes {0};
+    std::uint64_t turnIndex {0};
+};
+
 struct ProviderAgentTurnResponse {
     // Accumulated assistant text from this turn. May be empty when the only
     // output is tool calls (provider behaviour varies).
@@ -115,6 +144,12 @@ struct ProviderAgentTurnResponse {
     // MUST NOT contain API keys, secrets, user prompts, or argument/result JSON.
     std::string errorCode;
     std::string errorMessage;
+
+    // L4-h B1 (appended last, defaults keep every old initialisation): whether this turn left the process, and whether `usage` was really
+    // REPORTED by the server (present, strictly valid; an explicit 0/0 included) rather than being the default zero. true is never derived
+    // from non-zero numbers.
+    TurnDispatch dispatch {TurnDispatch::Unspecified};
+    bool usageExplicitlyReported {false};
 };
 
 // Stable backend code for a provider refusal that is DURABLE: the account's credit balance, quota or a billing /
@@ -240,5 +275,20 @@ struct ProviderAgentSessionRequest {
     // sent. std::nullopt (the default) leaves the first turn unrestricted.
     std::optional<NextTurnToolPolicy> firstTurnToolPolicy;
 };
+
+// L4-h A2: the identity a session is created FOR - the three catalog values of the beginSession() request that will follow (see
+// ProviderAgentSessionRequest). A factory that enforces the per-model agent-tool admission decides on the STORED records of exactly this
+// identity and binds the returned session to it (PinnedAgentSession). Plain values: nothing here refers to a catalog or a factory.
+struct AgentSessionModelRef {
+    application::ProviderId providerId;
+    application::ModelId modelId;
+    std::string apiModelId;
+};
+
+// The identity of a request, taken from the request itself - never from a second reading of the catalog.
+[[nodiscard]] inline AgentSessionModelRef agentSessionModelRefOf(const ProviderAgentSessionRequest& request)
+{
+    return AgentSessionModelRef {request.providerId, request.modelId, request.apiModelId};
+}
 
 } // namespace ai::providers

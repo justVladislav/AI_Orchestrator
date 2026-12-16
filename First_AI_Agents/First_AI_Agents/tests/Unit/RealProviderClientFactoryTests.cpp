@@ -36,6 +36,27 @@ public:
     }
 };
 
+// Counts every read and answers from a script, so a test can say "the store was not touched" or "touched once, for this
+// reference". It never returns a secret for a reference it was not told about.
+class RecordingCredentialStore final : public ICredentialStore {
+public:
+    std::string expectedReference;
+    std::optional<std::string> secret;
+    std::optional<ai::common::Error> failure;
+    mutable int loads {0};
+    mutable std::string lastReference;
+
+    ai::common::Result<void> store(const std::string&, const std::string&) override { return ai::common::Result<void>::ok(); }
+    ai::common::Result<std::optional<std::string>> load(const std::string& reference) const override
+    {
+        ++loads;
+        lastReference = reference;
+        if (failure.has_value()) return ai::common::Result<std::optional<std::string>>::failure(*failure);
+        return ai::common::Result<std::optional<std::string>>::ok(reference == expectedReference ? secret : std::nullopt);
+    }
+    ai::common::Result<void> remove(const std::string&) override { return ai::common::Result<void>::ok(); }
+};
+
 Provider provider(std::string id, std::string kind)
 {
     Provider value;
@@ -134,11 +155,121 @@ void testTheFactoryBuildsTheCommonObservedClientForBothKinds()
         "wiring: the policy refusal outranks the stop through the real observed call");
 }
 
+// L3-a RED case: a local provider WITHOUT a credential reference must now produce a client (it used to be refused as
+// provider.unsupported_kind). Only the creation is checked here; nothing is sent.
+void testALocalProviderWithoutAKeyCreatesAClient()
+{
+    InMemoryProviderRepository providers;
+    Provider local;
+    local.id = "local-provider";
+    local.name = "Local";
+    local.kind = "local";
+    local.baseUrl = "http://127.0.0.1:11999/v1";
+    require(providers.insert(local).success(), "local: provider seed failed");
+    FixedCredentialStore credentials;
+    ai::backend::RealProviderClientFactory factory(credentials, providers);
+    const auto created = factory.clientFor("local-provider", "local");
+    require(created.success(), "local: a client was not created without a key: "
+        + (created.success() ? std::string {} : created.error()->code));
+}
+
+Provider localProvider(const std::string& id, const std::string& kind, const std::string& baseUrl,
+    std::optional<std::string> credentialReference = std::nullopt)
+{
+    Provider value;
+    value.id = id;
+    value.name = id;
+    value.kind = kind;
+    value.baseUrl = baseUrl;
+    value.credentialReference = std::move(credentialReference);
+    return value;
+}
+
+std::string failureCode(const ai::common::Result<std::shared_ptr<IProviderClient>>& created)
+{
+    return created.success() ? std::string {} : created.error()->code;
+}
+
+// L3-a: both new kinds resolve to the ONE common observed client, with their own address and key rules. Only requests that never
+// reach a server are sent here (a stop before the request, a policy refusal): no socket is opened.
+void testTheLocalKindsAndTheirAddressAndKeyRules()
+{
+    using ai::backend::provider_client_detail::GenerateProviderClient;
+    std::stop_source stopped;
+    stopped.request_stop();
+
+    for (const std::string kind : {"local", "openai_compatible"}) {
+        InMemoryProviderRepository providers;
+        require(providers.insert(localProvider("p-nokey", kind, "http://127.0.0.1:11999/v1")).success(), "kinds: seed without key");
+        require(providers.insert(localProvider("p-key", kind, "http://localhost:11999/prefix/v1", std::string("ref-1"))).success(), "kinds: seed with key");
+        RecordingCredentialStore credentials;
+        credentials.expectedReference = "ref-1";
+        credentials.secret = "a-secret";
+        ai::backend::RealProviderClientFactory factory(credentials, providers);
+
+        const auto anonymous = factory.clientFor("p-nokey", kind);
+        require(anonymous.success() && dynamic_cast<GenerateProviderClient*>(anonymous.value().get()) != nullptr,
+            kind + ": the common observed client without a key");
+        require(credentials.loads == 0, kind + ": no credential reference means the store is not read");
+
+        const auto keyed = factory.clientFor("p-key", kind);
+        require(keyed.success() && dynamic_cast<GenerateProviderClient*>(keyed.value().get()) != nullptr, kind + ": the keyed client");
+        require(credentials.loads == 1 && credentials.lastReference == "ref-1", kind + ": exactly the stored reference was read, once");
+        require(anonymous.value().get() != keyed.value().get(), kind + ": a fresh client per resolution");
+
+        // The observed call reaches the policy gate and the cancellation point without any network.
+        const auto stoppedBefore = anonymous.value()->sendObserved(request(ai::models::PromptCacheMode::Disabled), stopped.get_token());
+        require(!stoppedBefore.result.success() && stoppedBefore.result.error()->code == "provider.cancelled" && !stoppedBefore.discardedResponse.has_value(),
+            kind + ": a stop before the request is a payload-free cancellation");
+        const auto cache = anonymous.value()->sendObserved(request(ai::models::PromptCacheMode::EphemeralOneHour), stopped.get_token());
+        require(!cache.result.success() && cache.result.error()->code == "provider.prompt_cache_unsupported",
+            kind + ": prompt caching is refused for a local kind, before any call");
+    }
+}
+
+void testTheLocalKindsRefuseWhatTheyMust()
+{
+    InMemoryProviderRepository providers;
+    require(providers.insert(localProvider("p-local", "local", "http://127.0.0.1:11999/v1")).success(), "refuse: seed local");
+    require(providers.insert(localProvider("p-remote", "local", "http://example.invalid/v1")).success(), "refuse: seed remote");
+    require(providers.insert(localProvider("p-lan", "openai_compatible", "http://192.168.1.5:8080/v1")).success(), "refuse: seed lan");
+    require(providers.insert(localProvider("p-bad", "local", "not an address")).success(), "refuse: seed bad");
+    require(providers.insert(localProvider("p-missing", "local", "http://127.0.0.1:11999/v1", std::string("ref-gone"))).success(), "refuse: seed missing key");
+    require(providers.insert(localProvider("p-crlf", "local", "http://127.0.0.1:11999/v1", std::string("ref-crlf"))).success(), "refuse: seed crlf key");
+    require(providers.insert(localProvider("p-empty", "local", "http://127.0.0.1:11999/v1", std::string("ref-empty"))).success(), "refuse: seed empty key");
+    RecordingCredentialStore credentials;
+    credentials.expectedReference = "ref-crlf";
+    credentials.secret = "abc\r\nX-Evil: 1";
+    ai::backend::RealProviderClientFactory factory(credentials, providers);
+
+    require(failureCode(factory.clientFor("nope", "local")) == "provider.selection_missing", "refuse: no such record");
+    require(failureCode(factory.clientFor("p-local", "openai_compatible")) == "provider.config_changed", "refuse: the record has another kind than asked");
+    require(failureCode(factory.clientFor("p-remote", "local")) == "provider.address_policy_refused", "refuse: a non-loopback address");
+    require(failureCode(factory.clientFor("p-lan", "openai_compatible")) == "provider.address_policy_refused", "refuse: a private-network address");
+    require(failureCode(factory.clientFor("p-bad", "local")) == "provider.address_invalid", "refuse: a malformed address");
+    require(credentials.loads == 0, "refuse: an address problem is found before the store is read");
+
+    require(failureCode(factory.clientFor("p-missing", "local")) == "credential.missing", "refuse: a reference without a stored secret is not anonymous");
+    require(credentials.loads == 1, "refuse: the missing key was looked up once");
+    require(failureCode(factory.clientFor("p-crlf", "local")) == "credential.invalid", "refuse: a key with CR/LF cannot be sent");
+    credentials.expectedReference = "ref-empty";
+    credentials.secret = std::string {};
+    require(failureCode(factory.clientFor("p-empty", "local")) == "credential.missing", "refuse: an empty key is missing, not anonymous");
+    credentials.failure = ai::common::Error {"credential.unavailable", "The credential store is unavailable"};
+    require(failureCode(factory.clientFor("p-crlf", "local")) == "credential.unavailable", "refuse: a store failure is propagated, never an anonymous client");
+
+    // The fixed endpoints of the old kinds and the unknown-kind refusal are unchanged by the new branch.
+    require(failureCode(factory.clientFor("p-local", "banana")) == "provider.unsupported_kind", "refuse: an unknown kind");
+}
+
 } // namespace
 
 int main()
 {
     try {
+        testALocalProviderWithoutAKeyCreatesAClient();
+        testTheLocalKindsAndTheirAddressAndKeyRules();
+        testTheLocalKindsRefuseWhatTheyMust();
         testProductionAdaptersValidateThePolicyBeforeAnyNetworkCall();
         testTheFactoryBuildsTheCommonObservedClientForBothKinds();
         std::cout << "RealProviderClientFactoryTests: OK\n";

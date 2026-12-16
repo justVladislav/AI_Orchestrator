@@ -504,11 +504,133 @@ void testSaturatedCountersAreFlaggedNotWrapped()
         "An overflowing counter must saturate and be flagged, never wrap");
 }
 
+// ---- L4-h B2 (T5): the usage gap is carried into the bucket its row belongs to ------------------------------------------------------------
+ModelExecution withGap(ModelExecution value, std::uint64_t lostTurns)
+{
+    value.unrecordedUsageTurns = lostTurns;
+    return value;
+}
+
+void testAUsageGapLandsInItsOwnBucketAndInTheRunTotal()
+{
+    auto rows = rosterRows();
+    rows[0] = withGap(rows[0], 1);                       // planner (the lead planning bucket)
+    rows[2] = withGap(rows[2], 2);                       // t1-a2: a task of w1
+    rows[6] = withGap(rows[6], 3);                       // integration
+    rows.push_back(withGap(row("ghost", 99, 1, "x"), 4));   // matches no slot: unattributed
+    const auto projection = projectManifestMemberUsage(rosterManifest(), rows);
+    require(projection.available && projection.partitionExact, "T5: the partition stays exact with a gap in every kind of bucket");
+
+    require(projection.planning.unrecordedUsageExecutions == 1 && projection.planning.unrecordedUsageTurns == 1
+            && projection.planning.incompleteCostExecutions == 1 && projection.planning.unknownPriceExecutions == 0
+            && projection.planning.usageIncomplete(),
+        "T5: the planner gap is in the planning bucket only, and it is not an unset price");
+    require(tasksOf(projection, "w1").unrecordedUsageExecutions == 1 && tasksOf(projection, "w1").unrecordedUsageTurns == 2
+            && tasksOf(projection, "w1").usageIncomplete() && tasksOf(projection, "w1").priceState() == ManifestUsagePriceState::Partial,
+        "T5: the worker gap is in its member bucket (recorded cost > 0: partial)");
+    require(!tasksOf(projection, "w2").usageIncomplete() && tasksOf(projection, "w2").priceState() == ManifestUsagePriceState::Known
+            && tasksOf(projection, "w3").unrecordedUsageTurns == 0,
+        "T5: another member does not inherit the gap");
+    require(projection.integration.unrecordedUsageExecutions == 1 && projection.integration.unrecordedUsageTurns == 3,
+        "T5: the integration gap is in the integration bucket");
+    require(projection.unattributed.unrecordedUsageExecutions == 1 && projection.unattributed.unrecordedUsageTurns == 4,
+        "T5: an unattributed row keeps its gap");
+    require(projection.runTotal.unrecordedUsageExecutions == 4 && projection.runTotal.unrecordedUsageTurns == 10
+            && projection.runTotal.incompleteCostExecutions == 4 && projection.runTotal.usageIncomplete()
+            && !projection.runTotal.saturated,
+        "T5: the run total is the independent sum 4 rows / 10 turns");
+    const auto lead = projection.lead();
+    require(lead.unrecordedUsageExecutions == 2 && lead.unrecordedUsageTurns == 4, "T5: lead() is planning + integration");
+    require(projection.totalFor("lead").unrecordedUsageTurns == 4, "T5: totalFor(lead) folds both lead buckets in");
+    require(!projection.totalFor("w3").usageIncomplete(), "T5: a member without a gap stays complete");
+
+    // the control: an unset price alone is not a gap
+    const auto priceOnly = projectManifestMemberUsage(rosterManifest(),
+        {row("planner", 0, 1, "planner", ModelExecutionStatus::Completed, 100, 50, 0, false)});
+    require(!priceOnly.runTotal.usageIncomplete() && priceOnly.runTotal.unknownPriceExecutions == 1
+            && priceOnly.runTotal.incompleteCostExecutions == 1 && priceOnly.runTotal.unrecordedUsageTurns == 0,
+        "T5: a price-only row has no usage gap");
+    // a row with BOTH reasons is one incomplete row
+    const auto both = projectManifestMemberUsage(rosterManifest(),
+        {withGap(row("planner", 0, 1, "planner", ModelExecutionStatus::Completed, 100, 50, 0, false), 2)});
+    require(both.runTotal.unknownPriceExecutions == 1 && both.runTotal.unrecordedUsageExecutions == 1
+            && both.runTotal.incompleteCostExecutions == 1 && both.runTotal.priceState() == ManifestUsagePriceState::Unknown,
+        "T5: both reasons on one row count once in the union; all rows incomplete with no amount is unknown");
+}
+
+void testATamperedUsageGapCounterIsCaughtOnItsOwn()
+{
+    auto rows = rosterRows();
+    rows[2] = withGap(rows[2], 2);
+    const auto healthy = projectManifestMemberUsage(rosterManifest(), rows);
+    require(usagePartitionMismatches(healthy).empty(), "T5: a healthy gapped projection has no mismatch");
+    const auto mentions = [](const std::vector<std::string>& lines, const char* field) {
+        return std::any_of(lines.begin(), lines.end(), [&](const std::string& line) {
+            return line.rfind(std::string("usage.partition_mismatch: ") + field + " ", 0) == 0;
+        });
+    };
+    auto tampered = healthy;
+    tampered.members[1].tasks.unrecordedUsageTurns += 1;   // ONLY the turn counter differs
+    auto lines = usagePartitionMismatches(tampered);
+    require(lines.size() == 1 && mentions(lines, "unrecordedUsageTurns"), "T5: a tampered turn counter is the only mismatch and is named");
+    tampered = healthy;
+    tampered.members[1].tasks.unrecordedUsageExecutions += 1;
+    lines = usagePartitionMismatches(tampered);
+    require(lines.size() == 1 && mentions(lines, "unrecordedUsageExecutions"), "T5: a tampered gap row counter is named on its own");
+    tampered = healthy;
+    tampered.members[1].tasks.incompleteCostExecutions += 1;
+    lines = usagePartitionMismatches(tampered);
+    require(lines.size() == 1 && mentions(lines, "incompleteCostExecutions"), "T5: a tampered union counter is named on its own");
+}
+
+void testTheNewCountersSaturateInAddAndAddExecutionAndNeverLookKnown()
+{
+    const auto max = std::numeric_limits<std::uint64_t>::max();
+    // addExecution: at the ceiling plus one more lost turn
+    ManifestUsageTotals atCeiling;
+    atCeiling.executions = 1;
+    atCeiling.unrecordedUsageExecutions = 1;
+    atCeiling.unrecordedUsageTurns = max;
+    atCeiling.addExecution(withGap(row("x", 1, 1, "r"), 1));
+    require(atCeiling.unrecordedUsageTurns == max && atCeiling.saturated, "T5: addExecution saturates the turn counter, no wrap");
+    require(atCeiling.priceState() != ManifestUsagePriceState::Known && atCeiling.usageIncomplete(), "T5: a saturated total is never Known");
+    // add: two totals whose turns overflow
+    ManifestUsageTotals left;
+    left.unrecordedUsageTurns = max - 1;
+    ManifestUsageTotals right;
+    right.unrecordedUsageTurns = 5;
+    left.add(right);
+    require(left.unrecordedUsageTurns == max && left.saturated, "T5: add saturates the turn counter, no wrap");
+    ManifestUsageTotals rowsTotal;
+    rowsTotal.unrecordedUsageExecutions = max;
+    ManifestUsageTotals one;
+    one.unrecordedUsageExecutions = 1;
+    rowsTotal.add(one);
+    require(rowsTotal.unrecordedUsageExecutions == max && rowsTotal.saturated, "T5: add saturates the gap row counter");
+    ManifestUsageTotals unionTotal;
+    unionTotal.incompleteCostExecutions = max;
+    unionTotal.addExecution(withGap(row("y", 1, 1, "r"), 1));
+    require(unionTotal.incompleteCostExecutions == max && unionTotal.saturated, "T5: addExecution saturates the union counter");
+
+    // through the projection: two rows at the largest storable value plus a third overflow one bucket
+    const auto largest = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    const auto projection = projectManifestMemberUsage(rosterManifest(),
+        {withGap(row("a", 1, 1, "r"), largest), withGap(row("b", 1, 2, "r"), largest), withGap(row("c", 1, 3, "r"), 2)});
+    require(projection.runTotal.unrecordedUsageTurns == max && projection.runTotal.saturated && projection.runTotal.usageIncomplete(),
+        "T5: the run total saturates from real rows");
+    require(hasDiagnostic(projection, "usage.counter_saturated") && projection.runTotal.saturated,
+        "T5: a saturated projection is flagged by the existing diagnostic (partitionExact keeps its attribution meaning)");
+    require(projection.runTotal.priceState() != ManifestUsagePriceState::Known, "T5: ...and never a known total");
+}
+
 } // namespace
 
 int runManifestMemberUsageTests()
 {
     try {
+        testAUsageGapLandsInItsOwnBucketAndInTheRunTotal();
+        testATamperedUsageGapCounterIsCaughtOnItsOwn();
+        testTheNewCountersSaturateInAddAndAddExecutionAndNeverLookKnown();
         testRosterRowsLandInTheirMembersByPosition();
         testSingleAssignmentUsesTheOrdinalAllocation();
         testEveryAttemptAndStatusIsCounted();

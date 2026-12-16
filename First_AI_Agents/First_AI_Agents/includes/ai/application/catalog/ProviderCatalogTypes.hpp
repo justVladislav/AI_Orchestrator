@@ -108,6 +108,26 @@ enum class LongContextPricingProblem {
 [[nodiscard]] const char* longContextPricingProblemCode(LongContextPricingProblem problem) noexcept;
 [[nodiscard]] const char* longContextPricingProblemMessage(LongContextPricingProblem problem) noexcept;
 
+// L2-1: the owner's declaration about the API price of ONE model. A rate of 0 still means "not entered" (unknown) and never
+// "free"; a model is free ONLY when its owner declared it explicitly AND all ten rates are zero. Two values only and no third
+// "priced" value: whether a usage is priced completely is decided by the calculation for that usage, never by this label.
+// Unspecified is the default of every new, imported or migrated model. Hardware and electricity are not part of this declaration.
+enum class ModelPriceDeclaration {
+    Unspecified,
+    ExplicitFree
+};
+
+// The stable persisted spelling ("unspecified" / "explicit_free") and its strict inverse: any other text is nullopt - it is
+// never repaired into Unspecified and never read as ExplicitFree.
+[[nodiscard]] const char* modelPriceDeclarationToken(ModelPriceDeclaration declaration) noexcept;
+[[nodiscard]] std::optional<ModelPriceDeclaration> parseModelPriceDeclarationToken(std::string_view token) noexcept;
+
+// The C++ enum is closed as well: true for exactly Unspecified and ExplicitFree. A value made by a cast (2, -1, INT_MAX, ...) is neither,
+// is never normalised into Unspecified and never stored: every command that takes a declaration refuses it BY NAME before it writes.
+[[nodiscard]] bool isKnownModelPriceDeclaration(ModelPriceDeclaration declaration) noexcept;
+inline constexpr const char* kModelPriceDeclarationInvalidCode = "model.price_declaration_invalid";
+[[nodiscard]] const char* modelPriceDeclarationInvalidMessage() noexcept;
+
 /**
  * One selectable model under a Provider. Prices are integer
  * micros-per-million-tokens (1 USD = 1,000,000 micros), never a formatted
@@ -137,7 +157,36 @@ struct Model {
     // Appended last so no positional initialisation of a Model ever shifts.
     LongContextPricing longContextPricing;
     std::uint64_t cacheWriteOneHourPriceMicrosPerMillionTokens {0};
+    // L4-h A1: the user's permission for application-validated agent tools, see AgentToolAdmission.hpp. Empty = not allowed.
+    // READ-ONLY for ordinary writes: IModelRepository::insert never stores a value given here and update never writes this column
+    // (it returns the value that is actually stored); only grantAgentToolAdmission / revokeAgentToolAdmission change it. The same
+    // precedent as isDefault + setDefaultModel. Appended last so no positional initialisation of a Model ever shifts.
+    std::string agentToolAdmission;
+    // L2-1: the owner's price declaration (see ModelPriceDeclaration). READ-ONLY for ordinary writes, exactly like
+    // agentToolAdmission: IModelRepository::insert never stores a value given here (a new model is Unspecified) and update never
+    // writes it (it returns the stored value); only setPriceDeclaration changes it. Appended last so no positional initialisation shifts.
+    ModelPriceDeclaration priceDeclaration {ModelPriceDeclaration::Unspecified};
 };
+
+// True when ANY of the ten rates of the model is non-zero: the five flat rates (input, output, cache-write, cache-read,
+// cache-write-one-hour) and the same five of the long-context tier. The tier THRESHOLD is not a rate and is never looked at.
+[[nodiscard]] bool modelHasNonZeroRate(const Model& model) noexcept;
+
+enum class ModelPriceDeclarationProblem {
+    None,
+    // ExplicitFree together with at least one non-zero rate of the ten: the declaration and the rates contradict each other.
+    FreeWithNonZeroRate
+};
+
+// THE rule of the declaration, shared by every layer that can let one in (the service, the in-memory repository, the SQLite
+// constraint and every SQLite read). Pure; it never repairs anything.
+[[nodiscard]] ModelPriceDeclarationProblem checkModelPriceDeclaration(const Model& model) noexcept;
+inline constexpr const char* kModelPriceConflictCode = "model.price_conflicts_with_free_declaration";
+
+// The declaration a cost site may RECORD for the execution it just priced from this Model copy: ExplicitFree only when the copy is
+// declared free AND its ten rates agree with that declaration, Unspecified otherwise (an invalid declaration is never durable proof).
+[[nodiscard]] ModelPriceDeclaration provenPriceDeclaration(const Model& model) noexcept;
+[[nodiscard]] const char* modelPriceDeclarationProblemMessage(ModelPriceDeclarationProblem problem) noexcept;
 
 // isDefault is deliberately absent from both request DTOs: a model always
 // starts non-default and can only become the provider's default through the

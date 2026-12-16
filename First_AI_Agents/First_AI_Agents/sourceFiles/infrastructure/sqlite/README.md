@@ -6,6 +6,11 @@ these implementation headers or access native SQLite handles.
 
 ## Ownership
 
+- Current schema **79** adds per-model agent-tool admission (76), unrecorded-usage
+  counts (77), explicit price declarations (78), and local request limits (79).
+  Each step has its own focused migration file and transaction. Existing numeric
+  price fields and historical amounts are preserved; an unspecified declaration
+  does not erase positive rates. See the [upgrade guide](../../../../../docs/releases/1.1.0.md).
 - Schema 75 adds compaction intents; schema 74 retains nullable compaction price
   completeness and schema 73 updates only the old, untouched Sol catalog seed.
   Historical financial amounts are not recalculated by these migrations.

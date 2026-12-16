@@ -364,6 +364,12 @@ struct AgentToolTurnLoopRequest {
     // later supplies the prices (the catalog is never re-read in between). 0 (the default) is flat
     // pricing: nothing is classified and legacy callers stay flat. Never read by the budget guard.
     std::uint64_t longContextThresholdInputTokens {0};
+
+    // D3-1 (appended last): the context window the owner DECLARED for the model that prices this loop - configured, never measured; 0 (the
+    // default) means "not declared" and silences the request-size advisory. It comes from the SAME immutable Model copy as the threshold
+    // above. Used only to compare the size of each local/openai_compatible request with it: the result is an informational line in
+    // AgentToolTurnLoopOutcome::diagnosticWarnings, never a gate (nothing is blocked, shortened or sent differently).
+    std::uint64_t configuredContextWindowTokens {0};
 };
 
 struct AgentToolTurnLoopOutcome {
@@ -448,6 +454,13 @@ struct AgentToolTurnLoopOutcome {
     // travel with the outcome on EVERY return path (success included) so a caller can put them in a
     // persisted report instead of letting them vanish. Bounded and free of provider text.
     std::vector<std::string> diagnosticWarnings;
+
+    // L4-h B1 (appended last): how many of THIS operation's provider turns (primary and internal repair together) may have been paid for
+    // but returned no usable usage - the request may have left the process and the answer was refused, cut off, malformed, missing its usage
+    // or never arrived. `usage` above does NOT contain them and no number is guessed: a value > 0 says that `usage` understates the spend.
+    // Counted locally for this outcome only (never a delta of the shared guard, which also holds other workers' gaps) and filled on every
+    // return path after a session was created; 0 when no turn went through a session (a refused factory, an early refusal).
+    std::uint64_t unrecordedUsageTurns {0};
 };
 
 class AgentToolTurnLoopRunner {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <unordered_map>
 
 namespace ai::application {
@@ -24,6 +25,10 @@ struct EffectiveCost {
 //   2. costPriceKnown == false     the stored incomplete amount - including ZERO - never revalued: an
 //                                  unpriced execution is not free, and the catalog may differ now.
 //   3. cost 0, price known, no usage   an exact zero (the row never reached a provider).
+//   3b. L2-1: priceDeclaration == ExplicitFree   the stored pair, whatever it is: the row was priced from a Model copy proven free when it
+//                                  finished, so a known zero with tokens is the durable answer and is never revalued (it is a zero by
+//                                  declaration, not a historical row without an amount). Checked after 1/2 and the usage gap, which
+//                                  return the same stored pair anyway.
 // Only a row that carries real usage yet no durable amount (a historical row from before costs
 // were stored; costPriceKnown defaults to true) is derived again, and only where that is exact:
 //   4. the model is flat           the flat formula over the row's input/output tokens.
@@ -36,7 +41,11 @@ EffectiveCost effectiveCost(const ModelExecution& execution,
     const std::unordered_map<ModelId, const Model*>& models)
 {
     if (execution.costMicros > 0) return {execution.costMicros, execution.costPriceKnown};
+    // L4-h B2: a row that lost the usage of some provider turns (B1) is never revalued. Its recorded tokens are only part of what
+    // was spent, so neither today's catalog rates nor the "legacy row" rule may turn them into an amount: only the stored pair counts.
+    if (execution.unrecordedUsageTurns > 0) return {execution.costMicros, execution.costPriceKnown};
     if (!execution.costPriceKnown) return {0, false};
+    if (execution.priceDeclaration == ModelPriceDeclaration::ExplicitFree) return {execution.costMicros, execution.costPriceKnown};
     if (execution.inputTokens == 0 && execution.outputTokens == 0) return {0, true};
     // Cache audit fields did not exist on the historical rows handled below.
     // Their presence proves that a known zero is a durable modern result (for
@@ -53,8 +62,28 @@ EffectiveCost effectiveCost(const ModelExecution& execution,
     models::TokenUsage usage;
     usage.inputTokens = execution.inputTokens;
     usage.outputTokens = execution.outputTokens;
+    // L2-1: this row did NOT record a free declaration, so today's declaration of the model is no evidence about it: it is revalued
+    // exactly as before, through a copy of the model without the live declaration. (Without this a model declared free TODAY would turn
+    // a historical row with unknown price into a "known zero".) A copy is made only for a model that is declared.
+    if (found->second->priceDeclaration != ModelPriceDeclaration::Unspecified) {
+        Model undeclared = *found->second;
+        undeclared.priceDeclaration = ModelPriceDeclaration::Unspecified;
+        const auto flatUndeclared = computeSingleResponseCostMicros(undeclared, usage);
+        return {flatUndeclared.costMicros, flatUndeclared.priceKnown};
+    }
     const auto flat = computeSingleResponseCostMicros(*found->second, usage);
     return {flat.costMicros, flat.priceKnown};
+}
+
+// The new usage counters never wrap: at the ceiling they stay there and the aggregate says so.
+void addSaturating(std::uint64_t& target, std::uint64_t value, bool& saturated) noexcept
+{
+    if (value > std::numeric_limits<std::uint64_t>::max() - target) {
+        target = std::numeric_limits<std::uint64_t>::max();
+        saturated = true;
+        return;
+    }
+    target += value;
 }
 
 void addExecution(ExecutionAggregate& aggregate, const ModelExecution& execution,
@@ -73,6 +102,13 @@ void addExecution(ExecutionAggregate& aggregate, const ModelExecution& execution
     aggregate.outputTokens += execution.outputTokens;
     aggregate.costMicros += cost.costMicros;
     if (!cost.priceKnown) ++aggregate.unknownPriceExecutionCount;
+    const bool usageGap = execution.unrecordedUsageTurns > 0;
+    if (usageGap) {
+        addSaturating(aggregate.unrecordedUsageExecutionCount, 1, aggregate.usageCountersSaturated);
+        addSaturating(aggregate.unrecordedUsageTurns, execution.unrecordedUsageTurns, aggregate.usageCountersSaturated);
+    }
+    // The union of the two reasons: a row that is both unpriced and gapped is ONE incomplete row.
+    if (usageGap || !cost.priceKnown) addSaturating(aggregate.incompleteCostExecutionCount, 1, aggregate.usageCountersSaturated);
     aggregate.totalLatencyMs += execution.latencyMs;
 }
 

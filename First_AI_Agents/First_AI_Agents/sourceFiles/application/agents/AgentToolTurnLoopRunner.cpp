@@ -1,4 +1,6 @@
 #include "ai/application/agents/AgentToolTurnLoopRunner.hpp"
+#include "ai/application/agents/AgentRequestSizeAdvisory.hpp"
+#include "ai/application/agents/FailedProviderTurnSettlement.hpp"
 #include "ai/application/budget/CostCalculation.hpp"
 
 #include "ai/application/workspace/FilesystemPathUtils.hpp"
@@ -86,7 +88,7 @@ const char* kProposeChangeSetInputSchema = R"JSON({
           "operation": { "type": "string", "enum": ["create", "modify", "delete", "rename"] },
           "relative_path": { "type": "string", "minLength": 1, "maxLength": 4096, "description": "Path relative to the project root." },
           "source_path": { "type": ["string", "null"], "minLength": 1, "maxLength": 4096, "description": "Rename only: the original workspace-relative location. The JSON literal null for every other operation - never omitted." },
-          "proposed_content": { "type": ["string", "null"], "maxLength": 8388608, "description": "Create/Modify: the complete UTF-8 file text (an empty string is a valid empty marker file). The JSON literal null for Delete/Rename - never omitted. You never supply a hash of any kind here or anywhere else in this object; the Backend computes and verifies it independently." }
+          "proposed_content": { "type": ["string", "null"], "maxLength": 8388608, "description": "Create/Modify: the complete UTF-8 file text (an empty string is a valid empty marker file). Text copied from a workspace_read_file result is the value of its content field, never the whole result object or its metadata. The JSON literal null for Delete/Rename - never omitted. You never supply a hash of any kind here or anywhere else in this object; the Backend computes and verifies it independently." }
         },
         "required": ["change_id", "operation", "relative_path", "source_path", "proposed_content"],
         "additionalProperties": false
@@ -222,6 +224,22 @@ const char* const kWorkspaceToolsSystemPromptImpl =
     "filesystem paths in any argument. Do not also restate or describe "
     "the proposal in a text message - the tool call itself IS your "
     "answer; once you call it, stop.\n\n"
+    "Copying file text into a proposal: workspace_read_file returns a "
+    "JSON object with the fields content, encoding, relativePath, "
+    "sizeBytes and truncated. Only the value of its content field is the "
+    "file's text; the other fields describe the read. When a change must "
+    "reproduce a file's text, use the value of content - never the "
+    "serialized response object and never its metadata. proposed_content "
+    "is the complete desired text of the file, given as the ordinary JSON "
+    "string value of that argument: a real line break stays one line "
+    "break in the text (never the two characters backslash and n) and "
+    "nothing is unescaped twice. Keep significant whitespace, quotes, "
+    "backslashes, Unicode and a final line break. A read whose truncated "
+    "field is true is not the whole file: never present it as a complete "
+    "copy and never work around the read limits. If the task itself asks "
+    "for a JSON file, that JSON is simply the desired text; a content or "
+    "encoding field inside the file you are asked to write is no reason "
+    "to unwrap it.\n\n"
     "Fallback only, if you are truly unable to call a tool: reply with a "
     "single ```json code fence and nothing else - no words before or "
     "after it - containing exactly the same {\"schemaVersion\": "
@@ -1279,6 +1297,10 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
     // diagnosticWarnings on every outcome, named on a failed outcome's message, and published as a stage
     // progress event when a sink exists.
     std::string lostTurnRecords;
+    // D3-1: informational request-size lines of this call (primary and repair sessions together), appended to diagnosticWarnings after the
+    // lost-record line below. A session has its own accumulator; a repair session starts a fresh one.
+    std::vector<std::string> requestSizeWarnings;
+    AgentRequestSizeAdvisor requestSizeAdvisor;
     auto result = [&]() -> AgentToolTurnLoopOutcome {
     AgentToolTurnLoopOutcome outcome;
     if (request.providerBudgetGuard) {
@@ -1302,8 +1324,9 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
         request.sessionRequest.tools.push_back(requestDiagnosticReadToolDefinition());
     }
 
+    // L4-h A2: the session is created FOR the identity of the beginSession() request below (the same three values, never a second catalog read).
     auto sessionResult = sessionFactory_.createSession(
-        request.sessionRequest.providerId, request.providerKind);
+        request.sessionRequest.providerId, request.providerKind, providers::agentSessionModelRefOf(request.sessionRequest));
     if (!sessionResult.success()) {
         outcome.errorCode = sessionResult.error()->code;
         outcome.errorMessage = sessionResult.error()->message;
@@ -1374,6 +1397,8 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
     };
 
     models::TokenUsage totalUsage;
+    // L4-h B1: this operation's own gap counter (see AgentToolTurnLoopOutcome::unrecordedUsageTurns).
+    std::uint64_t unrecordedUsageTurns = 0;
     std::size_t totalToolCalls = 0;
 
     // Stamps the audited tool-evidence counts onto any outcome about to be
@@ -1384,6 +1409,7 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
         out.totalToolCalls = totalToolCalls;
         out.successfulInspectionCalls = successfulInspectionCalls;
         out.totalReturnedBytes = totalReturnedBytesAccum;
+        out.unrecordedUsageTurns = unrecordedUsageTurns;
         out.inspectedRelativePaths.assign(
             attemptInspectedPaths.begin(), attemptInspectedPaths.end());
     };
@@ -1534,6 +1560,48 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
         return common::Result<bool>::ok(finalTurn);
     };
 
+    // L4-h B1: the settlement of a turn that WAS handed to the session and failed, through the one shared component. Called exactly once per
+    // real begin/submit failure, never for a refused admission (that owns no slot). The adapter's facts are consumed even without a guard.
+    // A known usage of a refused answer is counted here (local aggregate and shared guard) and audited as a "refused" turn; an unknown one
+    // becomes a gap. A new persistence/overflow failure of the guard is returned and replaces the session's own failure code.
+    const auto settleFailedTurn = [&](providers::IProviderAgentSession& session) -> std::optional<common::Error> {
+        const auto facts = session.takeFailedTurnFacts();
+        const auto settled = settleFailedProviderTurn(
+            facts, totalUsage, request.longContextThresholdInputTokens, unrecordedUsageTurns, request.providerBudgetGuard.get());
+        if (settled.countedUsage.has_value()) {
+            const std::size_t turnIndex = persistedTurnCount++;
+            const auto record = refusedTurnRecord(generateUuid(), toolSession.sessionId, turnIndex, *settled.countedUsage,
+                std::chrono::system_clock::now(), request.sessionRequest.maxOutputTokens);
+            std::string note;
+            if (!record.has_value()) {
+                note = "provider turn " + std::to_string(turnIndex) + " record not stored (usage_out_of_audit_range)";
+            } else if (const auto stored = toolExecution_.recordTurn(*record); !stored.success()) {
+                note = "provider turn " + std::to_string(turnIndex) + " record not stored (" + stored.error()->code + ")";
+            }
+            if (!note.empty()) {
+                if (lostTurnRecords.size() < 256) {
+                    if (!lostTurnRecords.empty()) lostTurnRecords += "; ";
+                    lostTurnRecords += note;
+                }
+                if (eventSink != nullptr && stageId != nullptr)
+                    eventSink->publish(progressEvent(request.runId, *stageId, 0.0, "Diagnostics lost: " + note));
+            }
+        }
+        return settled.budgetError;
+    };
+
+    // D3-1: the size fact of the turn that was just handed to the session. It is consumed after EVERY real begin/submit (so an older fact
+    // can never describe a later call) and read before any settlement or early return; a refused admission makes no session call and
+    // never reaches this. Only the local kinds are estimated; the line is informational and changes nothing else.
+    const auto observeRequestSize = [&](providers::IProviderAgentSession& session) {
+        const auto fact = session.takeRequestSizeFacts();
+        if (request.providerKind != "local" && request.providerKind != "openai_compatible") return;
+        if (auto line = requestSizeAdvisor.observe(
+                fact, static_cast<std::uint64_t>(request.sessionRequest.maxOutputTokens), request.configuredContextWindowTokens)) {
+            requestSizeWarnings.push_back(std::move(*line));
+        }
+    };
+
     const auto budgetedBegin = [&](providers::IProviderAgentSession& session,
                                    const providers::ProviderAgentSessionRequest& sessionRequest) {
         forcedTurnAllowedTools.clear();
@@ -1554,8 +1622,11 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
             }
         }
         auto response = session.beginSession(*toSend, stopToken);
-        if (!response.success() && request.providerBudgetGuard) {
-            request.providerBudgetGuard->abandonProviderTurn();
+        observeRequestSize(session);
+        if (!response.success()) {
+            if (const auto budgetError = settleFailedTurn(session)) {
+                return common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
+            }
         }
         return response;
     };
@@ -1575,8 +1646,11 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
             if (policy.has_value()) forcedTurnAllowedTools = policy->allowedToolNames;
         }
         auto response = session.submitToolResults(std::move(results), stopToken, std::move(policy));
-        if (!response.success() && request.providerBudgetGuard) {
-            request.providerBudgetGuard->abandonProviderTurn();
+        observeRequestSize(session);
+        if (!response.success()) {
+            if (const auto budgetError = settleFailedTurn(session)) {
+                return common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
+            }
         }
         return response;
     };
@@ -1643,20 +1717,29 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
             // reads the threshold or the partition.
             accumulateResponseUsage(
                 totalUsage, turn.usage, request.longContextThresholdInputTokens);
-            if (request.providerBudgetGuard) {
-                if (terminalWithoutUsage) {
-                    // Cancellation/provider failure did not produce a billable
-                    // completed turn. Release the shared request slot while
-                    // preserving the adapter's more precise terminal reason.
-                    request.providerBudgetGuard->abandonProviderTurn();
-                } else {
-                    const auto recorded = request.providerBudgetGuard->completeProviderTurn(turn.usage);
-                    if (!recorded.success()) {
-                        loopFailed = true;
-                        loopFailureOutcome.errorCode = recorded.error()->code;
-                        loopFailureOutcome.errorMessage = recorded.error()->message;
-                        return std::nullopt;
-                    }
+            // L4-h B1: a successful answer WITHOUT usable usage is settled from the adapter's own dispatch fact, not guessed: MaybeSent
+            // (an in-flight stop, a provider error with no numbers) is an unrecorded turn; NotSent (a stop or the turn allowance before any
+            // request) only releases the slot; an adapter that says nothing (Unspecified) keeps the previous behaviour. A usage the provider
+            // REPORTED - an explicit 0/0 included - is a normal completed turn.
+            const bool noUsableUsage = !turn.usageExplicitlyReported && turn.usage.inputTokens == 0 && turn.usage.outputTokens == 0;
+            if (noUsableUsage && (terminalWithoutUsage || turn.dispatch == providers::TurnDispatch::NotSent)) {
+                providers::FailedTurnFacts facts;
+                facts.dispatch = turn.dispatch;
+                const auto settled = settleFailedProviderTurn(
+                    facts, totalUsage, request.longContextThresholdInputTokens, unrecordedUsageTurns, request.providerBudgetGuard.get());
+                if (settled.budgetError.has_value()) {
+                    loopFailed = true;
+                    loopFailureOutcome.errorCode = settled.budgetError->code;
+                    loopFailureOutcome.errorMessage = settled.budgetError->message;
+                    return std::nullopt;
+                }
+            } else if (request.providerBudgetGuard) {
+                const auto recorded = request.providerBudgetGuard->completeProviderTurn(turn.usage, turn.usageExplicitlyReported);
+                if (!recorded.success()) {
+                    loopFailed = true;
+                    loopFailureOutcome.errorCode = recorded.error()->code;
+                    loopFailureOutcome.errorMessage = recorded.error()->message;
+                    return std::nullopt;
                 }
             }
             AgentProviderTurn record;
@@ -1976,7 +2059,8 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
             const std::string& message,
             std::string_view terminalInstruction) -> bool {
         auto repairSessionResult = sessionFactory_.createSession(
-            request.sessionRequest.providerId, request.providerKind);
+            request.sessionRequest.providerId, request.providerKind,
+            providers::agentSessionModelRefOf(request.sessionRequest));
         if (!repairSessionResult.success()) return false;
         repairAttempted = true;
         providers::ProviderAgentSessionRequest repairRequest = request.sessionRequest;
@@ -1987,6 +2071,7 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
               "inspection never counts. " + std::string(terminalInstruction);
         auto repairSession = std::move(repairSessionResult.value());
         enterRepairSessionBudget();
+        requestSizeAdvisor = AgentRequestSizeAdvisor {};   // D3-1: a new session has its own accumulator
         auto repaired = runTurnLoop(
             *repairSession, budgetedBegin(*repairSession, repairRequest));
         if (!repaired.has_value()) return false;
@@ -2559,8 +2644,9 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
                "corrected \"summary\" and \"changes\" arguments - do not write a text "
                "message instead.";
 
-        auto repairSessionResult =
-            sessionFactory_.createSession(request.sessionRequest.providerId, request.providerKind);
+        auto repairSessionResult = sessionFactory_.createSession(
+            request.sessionRequest.providerId, request.providerKind,
+            providers::agentSessionModelRefOf(request.sessionRequest));
         if (repairSessionResult.success()) {
             // The repair budget is spent from this point on regardless of
             // how the repair itself concludes (success, still-Rejected, or a
@@ -2571,6 +2657,7 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
             providers::ProviderAgentSessionRequest repairRequest = request.sessionRequest;
             repairRequest.userContent = repairStream.str();
             enterRepairSessionBudget();
+            requestSizeAdvisor = AgentRequestSizeAdvisor {};   // D3-1: a new session has its own accumulator
 
             loopFailed = false;
             loopFailureOutcome = AgentToolTurnLoopOutcome {};
@@ -2841,6 +2928,8 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
             result.errorMessage += "[" + lostTurnRecords + "]";
         }
     }
+    // D3-1: the request-size lines come AFTER the lost-record line and never touch errorMessage, status, usage or any gate.
+    for (auto& line : requestSizeWarnings) result.diagnosticWarnings.push_back(std::move(line));
     return result;
 }
 

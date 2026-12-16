@@ -65,9 +65,13 @@ enum class TurnUsageOutcome { Accumulated, Unavailable, Overflow, Inconsistent }
 // accounting becomes non-authoritative, and the caller stops the Run.
 TurnUsageOutcome accumulateTurnUsage(
     ProviderExecutionBudgetUsage& usage,
-    const models::TokenUsage& turnUsage)
+    const models::TokenUsage& turnUsage,
+    bool usageExplicitlyReported = false)
 {
-    if (turnUsage.inputTokens == 0 && turnUsage.outputTokens == 0) {
+    if (turnUsage.inputTokens == 0 && turnUsage.outputTokens == 0 && !usageExplicitlyReported) {
+        // Legacy rule, unchanged: an unreported 0/0 is "usage unavailable". A zero the provider REALLY reported (L4-h B1) is a known zero, but it
+        // is not exempt: it goes through the same cache-consistency, duration, overflow and cap checks below, so a malformed cache part of a
+        // 0/0 report is usage_invalid and never stays authoritative.
         usage.usageAuthoritative = false;
         return TurnUsageOutcome::Unavailable;
     }
@@ -553,8 +557,19 @@ common::Result<void> ProviderSessionBudgetGuard::raiseTurnLimit(
     return common::Result<void>::ok();
 }
 
+common::Result<void> ProviderSessionBudgetGuard::completeProviderTurn(const models::TokenUsage& turnUsage)
+{
+    return completeProviderTurnImpl(turnUsage, false);
+}
+
 common::Result<void> ProviderSessionBudgetGuard::completeProviderTurn(
-    const models::TokenUsage& turnUsage)
+    const models::TokenUsage& turnUsage, bool usageExplicitlyReported)
+{
+    return completeProviderTurnImpl(turnUsage, usageExplicitlyReported);
+}
+
+common::Result<void> ProviderSessionBudgetGuard::completeProviderTurnImpl(
+    const models::TokenUsage& turnUsage, bool usageExplicitlyReported)
 {
     std::unique_lock lock(mutex_);
     const auto releaseRequest = [&] {
@@ -572,7 +587,7 @@ common::Result<void> ProviderSessionBudgetGuard::completeProviderTurn(
         // it, and never re-trips a cap that is already stopped.
         const auto stopped = common::Result<void>::failure(error(usage_.stopCode, stopMessage_));
         ++usage_.turnsCompleted;
-        static_cast<void>(accumulateTurnUsage(usage_, turnUsage));
+        static_cast<void>(accumulateTurnUsage(usage_, turnUsage, usageExplicitlyReported));
         if (persistUsage_) {
             // Best effort: persistLocked() would overwrite stopCode with
             // persistence_failed, losing the real reason the Run stopped.
@@ -582,7 +597,7 @@ common::Result<void> ProviderSessionBudgetGuard::completeProviderTurn(
         return stopped;
     }
     ++usage_.turnsCompleted;
-    const auto accumulated = accumulateTurnUsage(usage_, turnUsage);
+    const auto accumulated = accumulateTurnUsage(usage_, turnUsage, usageExplicitlyReported);
     if (accumulated == TurnUsageOutcome::Unavailable) {
         const auto stopped = stopLocked(
             "provider_budget.usage_unavailable",
@@ -622,6 +637,43 @@ common::Result<void> ProviderSessionBudgetGuard::completeProviderTurn(
     }
     const auto persisted = persistLocked();
     releaseRequest();
+    return persisted;
+}
+
+common::Result<void> ProviderSessionBudgetGuard::abandonUnrecordedProviderTurn()
+{
+    std::unique_lock lock(mutex_);
+    // The slot is released and the waiters are woken on EVERY path, and only after the outcome of this call is decided (and persisted).
+    const auto release = [&] {
+        if (inFlightCount_ > 0) --inFlightCount_;
+        lock.unlock();
+        requestAvailable_.notify_all();
+    };
+    usage_.usageAuthoritative = false;
+    constexpr std::uint64_t kDurableMax = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    const bool alreadyStopped = !usage_.stopCode.empty();
+    if (usage_.unrecordedUsageTurns >= kDurableMax) {
+        // The durable column cannot hold one more: never wrap, never persist a smaller number.
+        if (alreadyStopped) {
+            if (persistUsage_) static_cast<void>(persistUsage_(usage_));
+            release();
+            return common::Result<void>::ok();
+        }
+        const auto stopped = stopLocked(
+            "provider_budget.usage_overflow",
+            "Provider token usage exceeded the representable range");
+        release();
+        return stopped;
+    }
+    ++usage_.unrecordedUsageTurns;
+    if (alreadyStopped) {
+        // Best effort, like a late completed response: persistLocked() would replace the real reason the Run stopped.
+        if (persistUsage_) static_cast<void>(persistUsage_(usage_));
+        release();
+        return common::Result<void>::ok();
+    }
+    const auto persisted = persistLocked();
+    release();
     return persisted;
 }
 

@@ -31,13 +31,35 @@ using sqlite_detail::optionalText;
 constexpr const char* providerColumns =
     "id, name, kind, base_url, enabled, credential_reference, created_at_ms, updated_at_ms";
 
+// The stored address as exact BYTES. columnText() builds a std::string from a C string and so stops at an embedded NUL;
+// an address stored with one (legacy text) would silently lose its tail before any comparison or write. SQLite's rule:
+// call sqlite3_column_text first, THEN sqlite3_column_bytes, and use the pointer before the next step/reset/finalize.
+// A NULL pointer for a non-NULL value means an allocation failure and is reported, never returned as a short row.
+common::Result<std::string> columnBytes(sqlite3_stmt* statement, int column)
+{
+    const unsigned char* text = sqlite3_column_text(statement, column);
+    const int length = sqlite3_column_bytes(statement, column);
+    if (text == nullptr) {
+        if (sqlite3_column_type(statement, column) == SQLITE_NULL) {
+            return common::Result<std::string>::ok(std::string {});   // the column is NOT NULL; as before, empty
+        }
+        return common::Result<std::string>::failure(
+            common::Error {"persistence.read_failed", "Could not read provider address"});
+    }
+    return common::Result<std::string>::ok(std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(length)));
+}
+
 common::Result<Provider> readProvider(sqlite3_stmt* statement)
 {
     Provider provider;
     provider.id = columnText(statement, 0);
     provider.name = columnText(statement, 1);
     provider.kind = columnText(statement, 2);
-    provider.baseUrl = columnText(statement, 3);
+    auto baseUrl = columnBytes(statement, 3);
+    if (!baseUrl.success()) {
+        return common::Result<Provider>::failure(*baseUrl.error());
+    }
+    provider.baseUrl = std::move(baseUrl.value());
     provider.enabled = sqlite3_column_int(statement, 4) != 0;
     provider.credentialReference = optionalText(statement, 5);
     provider.createdAt = fromMilliseconds(sqlite3_column_int64(statement, 6));

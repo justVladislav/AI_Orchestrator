@@ -130,6 +130,11 @@ void mergeAccumulatedUsage(
 //   - a partition while the model's tier is disabled, or untrusted accounting, is
 //     priceKnown=false and the long part contributes 0 - NEVER a flat price for long tokens;
 //   - a structurally invalid partition proves nothing: cost 0, priceKnown=false.
+//
+// L2-1: a model with priceDeclaration == ExplicitFree (and ten zero rates) prices every VALID usage at exactly 0 with priceKnown=true;
+// "valid" means the same trust/cache/cache-duration/partition checks as above. A malformed usage stays priceKnown=false (it is not
+// repaired by the declaration), and a declaration that contradicts the rates is never honoured (unknown). Without the declaration
+// (Unspecified, the default of every model) nothing above changes: a zero rate is "not entered", never free.
 [[nodiscard]] CostBreakdown computeAggregatedExecutionCostMicros(
     const Model& model,
     const models::TokenUsage& accumulatedUsage);

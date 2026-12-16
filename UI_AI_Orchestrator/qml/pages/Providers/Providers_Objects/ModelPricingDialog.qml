@@ -12,11 +12,21 @@ Dialog {
     property string modelId: ""
     property string modelName: ""
     property string errorText: ""
+    // L2-2: the LOCAL intent of the owner: "rates" or "free" (declared by the owner: every API rate is 0). Choosing it, opening and cancelling
+    // write nothing; only Save emits the intent, and the PAGE executes it. The three properties below are the page's view of the SAVED state of
+    // the pinned model (the live catalog snapshot), never a copy taken when the form opened.
+    property string priceMode: "rates"
+    property bool stateAvailable: true
+    property bool storedFree: false
+    property string storedModeLabel: ""
+    // the rate texts the owner had typed before choosing Free, so that choosing rates again gives them back
+    property var rateBackup: null
 
-    // The whole pricing form travels in ONE signal (the page saves it in ONE atomic Backend update):
-    // the flat prices, the cache prices and the long-context tier. longContextEnabled == false is the
-    // explicit removal of the tier (the page then sends zeros); the Backend validates everything else.
-    signal pricingAccepted(string modelId, string inputPrice, string outputPrice,
+    // The whole pricing form travels in ONE signal (the page saves it): the intent (declareFree), the flat prices, the cache prices and the
+    // long-context tier. declareFree == true means the ten rates are zero and the owner declares the model free. longContextEnabled == false is
+    // the explicit removal of the tier (the page then sends zeros); the Backend validates everything else.
+    signal refreshRequested()
+    signal pricingAccepted(string modelId, bool declareFree, string inputPrice, string outputPrice,
                             string cacheWritePrice, string cacheReadPrice,
                             string cacheWriteOneHourPrice,
                             bool longContextEnabled, string longContextThreshold,
@@ -36,6 +46,33 @@ Dialog {
         let value = (Number(micros || 0) / 1000000).toFixed(6)
         value = value.replace(/0+$/, "").replace(/\.$/, "")
         return value.length > 0 ? value : "0"
+    }
+
+    // The ten API rates of the model: the five flat ones and the same five of the long-context tier. The threshold is not a rate.
+    function rateFields() {
+        return [inputPriceField, outputPriceField, cacheWritePriceField, cacheReadPriceField, cacheWriteOneHourPriceField,
+                longContextInputPriceField, longContextOutputPriceField, longContextCacheWritePriceField,
+                longContextCacheReadPriceField, longContextCacheWriteOneHourPriceField]
+    }
+
+    // A purely local switch of the intent. Free makes all ten rate fields read 0 (and read-only); rates gives back what had been typed.
+    function selectMode(mode) {
+        if (mode === priceMode)
+            return
+        const fields = rateFields()
+        if (mode === "free") {
+            const typed = []
+            for (let i = 0; i < fields.length; ++i) {
+                typed.push(fields[i].text)
+                fields[i].text = decimalPrice(0)
+            }
+            rateBackup = typed
+        } else if (rateBackup !== null) {
+            for (let i = 0; i < fields.length; ++i)
+                fields[i].text = rateBackup[i]
+            rateBackup = null
+        }
+        priceMode = mode
     }
 
     // Every value below is exactly what the Backend stored: nothing is guessed or pre-filled for a
@@ -63,6 +100,10 @@ Dialog {
         longContextCacheWriteOneHourPriceField.text = tierEnabled
             ? decimalPrice(modelData.longContextCacheWriteOneHourPriceMicros) : ""
         errorText = ""
+        rateBackup = null
+        priceMode = "rates"
+        if (modelData.priceMode === "free")
+            selectMode("free")
         open()
     }
 
@@ -102,13 +143,89 @@ Dialog {
             spacing: dialog.hostWindow.dp(12)
 
             Text {
+                objectName: "pricingModelNameText"
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 text: dialog.modelName
                 color: dialog.colors.textPrimary
                 font.pixelSize: dialog.hostWindow.dp(12)
                 font.weight: Font.Medium
                 elide: Text.ElideRight
             }
+            // L2-2: the saved state and the explicit choice. Nothing is written by these controls.
+            ColumnLayout {
+                objectName: "priceModeSection"
+                Layout.fillWidth: true
+                spacing: dialog.hostWindow.dp(8)
+
+                Text {
+                    objectName: "priceStoredStateText"
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: qsTr("Saved state: %1").arg(dialog.stateAvailable ? dialog.storedModeLabel : qsTr("Price state unavailable"))
+                    color: dialog.stateAvailable ? dialog.colors.textSecondary : dialog.colors.warning
+                    font.pixelSize: dialog.hostWindow.dp(10)
+                    wrapMode: Text.WordWrap
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: dialog.hostWindow.dp(8)
+                    ProviderActionButton {
+                        objectName: "priceModeRatesButton"
+                        text: qsTr("Use rates")
+                        primary: dialog.priceMode === "rates"
+                        hostWindow: dialog.hostWindow
+                        colors: dialog.colors
+                        Accessible.checkable: true
+                        Accessible.checked: dialog.priceMode === "rates"
+                        onClicked: dialog.selectMode("rates")
+                    }
+                    ProviderActionButton {
+                        objectName: "priceModeFreeButton"
+                        text: qsTr("Free (declared by you)")
+                        primary: dialog.priceMode === "free"
+                        hostWindow: dialog.hostWindow
+                        colors: dialog.colors
+                        Accessible.checkable: true
+                        Accessible.checked: dialog.priceMode === "free"
+                        onClicked: dialog.selectMode("free")
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+                Text {
+                    objectName: "priceModeExplanation"
+                    Layout.fillWidth: true
+                    visible: dialog.priceMode === "free" || dialog.storedFree
+                    textFormat: Text.PlainText
+                    text: dialog.priceMode === "free"
+                          ? qsTr("Free means you declare the API price of this model as 0 for every rate. Your own hardware and electricity are not counted. Every rate below is 0 and cannot be changed while Free is chosen.")
+                          : qsTr("This model is saved as Free. Saving rates removes the Free declaration first, then saves the rates you enter.")
+                    color: dialog.colors.textSecondary
+                    font.pixelSize: dialog.hostWindow.dp(10)
+                    wrapMode: Text.WordWrap
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: !dialog.stateAvailable
+                    spacing: dialog.hostWindow.dp(8)
+                    Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: qsTr("The saved price state could not be confirmed. Reload it before saving.")
+                        color: dialog.colors.warning
+                        font.pixelSize: dialog.hostWindow.dp(10)
+                        wrapMode: Text.WordWrap
+                    }
+                    ProviderActionButton {
+                        objectName: "priceReloadButton"
+                        text: qsTr("Reload state")
+                        hostWindow: dialog.hostWindow
+                        colors: dialog.colors
+                        onClicked: dialog.refreshRequested()
+                    }
+                }
+            }
+
             Text {
                 Layout.fillWidth: true
                 text: qsTr("Enter prices in US dollars per one million tokens. They apply to new executions; the stored cost of an execution that already finished is never rewritten.")
@@ -124,12 +241,14 @@ Dialog {
                     id: inputPriceField
                     objectName: "inputPriceField"
                     Layout.fillWidth: true
+                    locked: dialog.priceMode === "free"
                     label: qsTr("Input tokens")
                 }
                 PriceField {
                     id: outputPriceField
                     objectName: "outputPriceField"
                     Layout.fillWidth: true
+                    locked: dialog.priceMode === "free"
                     label: qsTr("Output tokens")
                 }
             }
@@ -149,12 +268,14 @@ Dialog {
                     id: cacheWritePriceField
                     objectName: "cacheWritePriceField"
                     Layout.fillWidth: true
+                    locked: dialog.priceMode === "free"
                     label: qsTr("Cache write (5 min)")
                 }
                 PriceField {
                     id: cacheReadPriceField
                     objectName: "cacheReadPriceField"
                     Layout.fillWidth: true
+                    locked: dialog.priceMode === "free"
                     label: qsTr("Cache read")
                 }
             }
@@ -162,6 +283,7 @@ Dialog {
                 id: cacheWriteOneHourPriceField
                 objectName: "cacheWriteOneHourPriceField"
                 Layout.fillWidth: true
+                locked: dialog.priceMode === "free"
                 label: qsTr("Cache write (1 hour)")
             }
 
@@ -209,12 +331,14 @@ Dialog {
                         id: longContextInputPriceField
                         objectName: "longContextInputPriceField"
                         Layout.fillWidth: true
+                        locked: dialog.priceMode === "free"
                         label: qsTr("Input tokens")
                     }
                     PriceField {
                         id: longContextOutputPriceField
                         objectName: "longContextOutputPriceField"
                         Layout.fillWidth: true
+                        locked: dialog.priceMode === "free"
                         label: qsTr("Output tokens")
                     }
                 }
@@ -226,12 +350,14 @@ Dialog {
                         id: longContextCacheWritePriceField
                         objectName: "longContextCacheWritePriceField"
                         Layout.fillWidth: true
+                        locked: dialog.priceMode === "free"
                         label: qsTr("Cache write (5 min)")
                     }
                     PriceField {
                         id: longContextCacheReadPriceField
                         objectName: "longContextCacheReadPriceField"
                         Layout.fillWidth: true
+                        locked: dialog.priceMode === "free"
                         label: qsTr("Cache read")
                     }
                 }
@@ -239,6 +365,7 @@ Dialog {
                     id: longContextCacheWriteOneHourPriceField
                     objectName: "longContextCacheWriteOneHourPriceField"
                     Layout.fillWidth: true
+                    locked: dialog.priceMode === "free"
                     label: qsTr("Cache write (1 hour)")
                 }
 
@@ -261,6 +388,7 @@ Dialog {
             Text {
                 objectName: "pricingErrorText"
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 visible: dialog.errorText.length > 0
                 text: dialog.errorText
                 color: dialog.colors.error
@@ -272,6 +400,7 @@ Dialog {
                 Layout.fillWidth: true
                 Item { Layout.fillWidth: true }
                 ProviderActionButton {
+                    objectName: "cancelPricingButton"
                     text: qsTr("Cancel")
                     hostWindow: dialog.hostWindow
                     colors: dialog.colors
@@ -281,9 +410,11 @@ Dialog {
                     objectName: "savePricingButton"
                     text: qsTr("Save pricing")
                     primary: true
+                    enabled: dialog.stateAvailable
                     hostWindow: dialog.hostWindow
                     colors: dialog.colors
                     onClicked: dialog.pricingAccepted(dialog.modelId,
+                                                       dialog.priceMode === "free",
                                                        inputPriceField.text.trim(),
                                                        outputPriceField.text.trim(),
                                                        cacheWritePriceField.text.trim(),
@@ -309,6 +440,8 @@ Dialog {
         // (the long-context threshold) shows neither.
         property bool currency: true
         property string unit: qsTr(" ($ / 1M)")
+        // L2-2: a locked field shows its value and cannot be edited (the ten rates while Free is chosen).
+        property bool locked: false
         spacing: dialog.hostWindow.dp(5)
         Text {
             text: priceControl.label + priceControl.unit
@@ -337,9 +470,10 @@ Dialog {
                 anchors.fill: parent
                 anchors.leftMargin: priceControl.currency ? dialog.hostWindow.dp(28) : dialog.hostWindow.dp(11)
                 anchors.rightMargin: dialog.hostWindow.dp(10)
-                color: dialog.colors.textPrimary
+                color: priceControl.locked ? dialog.colors.textMuted : dialog.colors.textPrimary
                 font.pixelSize: dialog.hostWindow.dp(11)
                 verticalAlignment: TextInput.AlignVCenter
+                readOnly: priceControl.locked
                 selectByMouse: true
                 inputMethodHints: Qt.ImhFormattedNumbersOnly
             }

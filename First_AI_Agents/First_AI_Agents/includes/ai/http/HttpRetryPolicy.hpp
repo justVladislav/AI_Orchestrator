@@ -21,7 +21,10 @@ namespace ai::http {
  * Kept independent of libcurl so it can be exercised with a fake @p sendOnce
  * and an instant @p sleepFn in unit tests. Retries stop early on a
  * non-retryable response, on @p request.cancellationRequested becoming true,
- * or after @p maxAttempts attempts.
+ * or after @p maxAttempts attempts. With @p request.allowRetry false exactly
+ * one attempt is made, and a response whose transportFailure is
+ * RefusedByPolicy, ResponseTooLarge or CallbackFailed is never retried. The returned response carries the
+ * transportAttempts of the whole send and the summed connect counters.
  */
 /**
  * A caller-supplied verdict on a received response: true means "this refusal is durable - do not send it again".

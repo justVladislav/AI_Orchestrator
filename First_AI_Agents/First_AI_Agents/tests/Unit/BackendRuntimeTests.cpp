@@ -26,6 +26,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "SqliteSchema.hpp"
+namespace { constexpr int kLatestSchemaVersion = ai::infrastructure::sqlite_detail::supportedSchemaVersion; }
 
 namespace {
 
@@ -811,6 +813,49 @@ void testModelExecutionLifecycleAndRecoveryAcrossRestart()
     }
 }
 
+// L1-3b: the runtime owns exactly ONE provider configuration gate (inside the catalog service), and the credential service
+// uses that same gate. Only metadata operations and a reference-less removeCredential are used: the runtime's credential store
+// is the real platform store, which a test must never touch (no secret is written or removed here).
+void testTheProviderConfigGateIsOneInstanceSharedByCatalogAndCredentialServices()
+{
+    TemporaryPersistenceWorkspace workspace;
+    BackendRuntime runtime({workspace.databasePath});
+    require(runtime.storageAvailable(), "Fresh database must be available");
+
+    require(&runtime.providerConfigGate() == &runtime.providerCatalogService().configGate(),
+        "The runtime accessor must expose the catalog's own gate, not a second instance");
+
+    const auto created = runtime.providerCatalogService().createProvider(
+        {"Gate provider", "openai", "https://api.openai.invalid", true, std::nullopt});
+    require(created.success(), "Could not create provider for the gate composition test");
+    const ProviderId id = created.value();
+    const auto afterCreate = runtime.providerConfigGate().read(id);
+    require(afterCreate == GateState({2, 0}), "createProvider must open and close one scope of the shared gate: (2,0)");
+
+    require(runtime.providerCatalogService().setProviderEnabled(id, false).success(), "setProviderEnabled failed");
+    require(runtime.providerConfigGate().read(id) == GateState({4, 0}), "setProviderEnabled goes through the same gate: (4,0)");
+
+    require(runtime.providerCatalogService().setCredentialReference(id, std::string("provider:") + id).success(),
+        "setCredentialReference failed");
+    require(runtime.providerConfigGate().read(id) == GateState({6, 0}), "setCredentialReference goes through the same gate: (6,0)");
+    const auto stored = runtime.providerCatalogService().findProvider(id);
+    require(stored.success() && stored.value().has_value() && stored.value()->credentialReference.has_value()
+            && !stored.value()->enabled,
+        "The metadata operations must be persisted");
+
+    // The credential service shares the gate: removing a credential that has no reference touches no store, yet its outer
+    // area is visible on the runtime's gate. A second provider (no reference) keeps the real store out of the test.
+    const auto second = runtime.providerCatalogService().createProvider(
+        {"Gate provider two", "openai", "https://api.openai.invalid", true, std::nullopt});
+    require(second.success(), "Could not create the second provider");
+    require(runtime.providerConfigGate().read(second.value()) == GateState({2, 0}), "Second provider after create: (2,0)");
+    require(runtime.credentialManagementService().removeCredential(second.value()).success(),
+        "removeCredential without a reference must be an idempotent success");
+    require(runtime.providerConfigGate().read(second.value()) == GateState({4, 0}),
+        "The credential service must use the catalog's gate: its outer scope shows as (4,0)");
+    require(runtime.providerConfigGate().read(id) == GateState({6, 0}), "Another provider's state is untouched");
+}
+
 void testChatProviderAttemptsShareTheModelExecutionLedger()
 {
     TemporaryPersistenceWorkspace workspace;
@@ -818,7 +863,7 @@ void testChatProviderAttemptsShareTheModelExecutionLedger()
     const Project project = createProject(runtime.projectService(), workspace.projectRoot);
 
     const auto providerId = runtime.providerCatalogService().createProvider(
-        {"Unsupported chat provider", "openai_compatible", "https://example.invalid", true,
+        {"Unsupported chat provider", "openai_compatible", "http://localhost:11434/v1", true,
          std::nullopt});
     require(providerId.success(), "Could not create provider for chat-ledger test");
     const auto modelId = runtime.providerCatalogService().createModel(
@@ -1785,9 +1830,9 @@ void testTheProductionOwnerTakesAVerifiedCopyBeforeUpgrading()
             require(guest.storageAvailable(), "A guest opens the file");
             require(filesIn(backups).size() == 1, "...and creates no copy");
         }
-        require(scalarOf(workspace.databasePath, "PRAGMA user_version;", SQLITE_OPEN_READWRITE) == 75, "The database is upgraded");
+        require(scalarOf(workspace.databasePath, "PRAGMA user_version;", SQLITE_OPEN_READWRITE) == kLatestSchemaVersion, "The database is upgraded to the latest schema");
     }
-    {   // the real previous release: version 70 -> 75, the copy stays version 70 with the old data and without the new table
+    {   // the real previous release: version 70 -> the latest schema, the copy stays version 70 with the old data and without the new table
         TemporaryPersistenceWorkspace workspace;
         makeVersion70Database(workspace.databasePath, 2);
         const fs::path backups = workspace.databasePath.parent_path() / "backups";
@@ -1802,7 +1847,7 @@ void testTheProductionOwnerTakesAVerifiedCopyBeforeUpgrading()
                         SQLITE_OPEN_READONLY) == 0,
                 "...and without the new table");
         }
-        require(scalarOf(workspace.databasePath, "PRAGMA user_version;", SQLITE_OPEN_READWRITE) == 75, "The working database is ");
+        require(scalarOf(workspace.databasePath, "PRAGMA user_version;", SQLITE_OPEN_READWRITE) == kLatestSchemaVersion, "The working database is at the latest schema");
         require(scalarOf(workspace.databasePath, "SELECT count(*) FROM sqlite_master WHERE name = 'project_output_approvals';",
                     SQLITE_OPEN_READWRITE) == 1,
             "...with the new table");
@@ -2569,6 +2614,7 @@ int runBackendRuntimeTests()
     testLostDiagnosticArtifactsLeaveDurableWarningsAndEventsAcrossRestart();
     testWorkspaceAndCatalogPersistAcrossRestart();
     testModelExecutionLifecycleAndRecoveryAcrossRestart();
+    testTheProviderConfigGateIsOneInstanceSharedByCatalogAndCredentialServices();
     testChatProviderAttemptsShareTheModelExecutionLedger();
     testComparisonSessionUsesLedgerAndRecoversAcrossRestart();
     testProjectMemorySegmentRecordedAndPersistsAcrossRestart();

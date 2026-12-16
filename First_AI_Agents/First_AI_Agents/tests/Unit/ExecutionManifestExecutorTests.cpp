@@ -6311,6 +6311,73 @@ void testPlannedCreateTaskIsNotOfferedTheTypedNoChangeTerminal()
     }
 }
 
+// L6-F1 (R9): the contract about the shape of a file read ("use the content field, not the tool-result envelope") must reach the REAL session
+// request of a Manifest worker in BOTH Propose branches - a task that must create files (plannedCreatePaths) and one that edits - together with the
+// unchanged tool set. A check of the global prompt constant alone would not prove that either branch carries it. It proves what the request SAYS,
+// not that any model obeys it.
+void testBothProposeBranchesCarryTheFileReadContentContract()
+{
+    struct Seen {
+        std::vector<std::string> tools;
+        std::string systemPrompt;
+        std::string readDescription;
+        std::string proposeSchema;
+    };
+    auto seen = std::make_shared<std::vector<Seen>>();
+    const auto recordingSession = [seen](const std::string& path) {
+        auto session = std::make_unique<ScriptedProviderAgentSession>();
+        session->beginSessionHandler = [seen, path](const ProviderAgentSessionRequest& request) {
+            Seen entry;
+            for (const auto& tool : request.tools) {
+                entry.tools.push_back(tool.name);
+                if (tool.name == "workspace_read_file") entry.readDescription = tool.description;
+                if (tool.name == kProposeChangeSetToolName) entry.proposeSchema = tool.inputSchemaJson;
+            }
+            entry.systemPrompt = request.systemPrompt;
+            seen->push_back(std::move(entry));
+            return common::Result<ProviderAgentTurnResponse>::ok(withTurn(
+                toolCallResponse(kProposeChangeSetToolName, proposeArguments(path)), 0));
+        };
+        return session;
+    };
+    Fixture fx;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    ExecutionManifestExecutor executorUnderTest(fx.sessionFactory, toolExecution, changeProposals);
+    fx.sessionFactory.preparedSessions.push(recordingSession("new/one.md"));
+    fx.sessionFactory.preparedSessions.push(recordingSession("a/two.md"));
+    auto creator = makeTask("creator", {}, {});
+    creator.plannedCreatePaths = {std::filesystem::path("new/one.md")};
+    auto request = makeExecutionRequest(
+        fx, makeManifest({creator, makeTask("editor", {}, {"a/two.md"})}, /*parallelism=*/1), /*maxAttempts=*/1);
+    const auto outcome = executorUnderTest.execute(std::move(request), {});
+    require(outcome.status == ManifestExecutionStatus::Completed, "Both tasks must complete with a concrete proposal");
+    require(seen->size() == 2, "Expected one session request per task");
+    const auto has = [](const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; };
+    for (std::size_t index = 0; index < seen->size(); ++index) {
+        const auto& entry = (*seen)[index];
+        const std::string which = index == 0 ? "the planned-create branch" : "the edit branch";
+        require(has(entry.systemPrompt, "workspace_read_file returns a JSON object with the fields content, encoding, relativePath, sizeBytes and truncated")
+                && has(entry.systemPrompt, "use the value of content - never the serialized response object and never its metadata")
+                && has(entry.systemPrompt, "never the two characters backslash and n")
+                && has(entry.systemPrompt, "truncated field is true is not the whole file")
+                && has(entry.systemPrompt, "no reason to unwrap it"),
+            ("The effective system prompt of " + which + " lost the file-read content contract").c_str());
+        require(has(entry.readDescription, "its content field holds the file text") && has(entry.readDescription, "truncated true means content is not the whole file"),
+            ("The workspace_read_file description of " + which + " does not name its content field").c_str());
+        require(has(entry.proposeSchema, "Text copied from a workspace_read_file result is the value of its content field, never the whole result object or its metadata."),
+            ("The proposed_content description of " + which + " lost the content-field sentence").c_str());
+        require(std::find(entry.tools.begin(), entry.tools.end(), std::string(kProposeChangeSetToolName)) != entry.tools.end(),
+            ("The propose tool is still offered in " + which).c_str());
+        // nothing private or specific leaks into the production prompt
+        require(!has(entry.systemPrompt, "acceptance-result") && !has(entry.systemPrompt, "seed.txt") && !has(entry.systemPrompt, "L6SEED"),
+            ("The production prompt of " + which + " must not carry any live fixture name").c_str());
+    }
+    // The branches are still different from each other in what they must not share: only the edit branch is offered the typed no-change terminal.
+    require(has((*seen)[1].systemPrompt, kSubmitTaskNoChangesToolName) && !has((*seen)[0].systemPrompt, kSubmitTaskNoChangesToolName),
+        "The no-change terminal wording must stay exclusive to the branch that edits");
+}
+
 // Bounded repair: a primary attempt that ends without any tool call (prose)
 // fails parsing, gets exactly ONE repair session, and a second malformed
 // terminal never triggers a third attempt.
@@ -7599,6 +7666,7 @@ int main()
         testParallelWorkersNeverExceedHardCeilingOrStealReservations();
         testFinalTaskTurnReceivesTerminalOnlyPolicy();
         testPlannedCreateTaskIsNotOfferedTheTypedNoChangeTerminal();
+        testBothProposeBranchesCarryTheFileReadContentContract();
         testMalformedTerminalGetsExactlyOneRepairAndNoThirdAttempt();
         testVerificationRepairWaveReservesEveryRepairTaskBeforeTheFirstRepairWorker();
         testVerificationRepairWaveIsRefusedAsAWholeWhenFloorsDoNotFit();

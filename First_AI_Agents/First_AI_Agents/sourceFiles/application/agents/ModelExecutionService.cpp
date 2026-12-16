@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -84,6 +85,11 @@ common::Result<ModelExecution> ModelExecutionService::finishExecution(
         return common::Result<ModelExecution>::failure(executionError(
             "model_execution.invalid_outcome", "An execution outcome must be terminal"));
     }
+    // The enum is closed: an unknown marker is refused before anything is read or updated (the Pending/Running row stays as it was).
+    if (!isKnownModelPriceDeclaration(request.priceDeclaration)) {
+        return common::Result<ModelExecution>::failure(executionError(
+            "model_execution.invalid_price_declaration", modelPriceDeclarationInvalidMessage()));
+    }
 
     auto found = repository_.findExecution(id);
     if (!found.success()) return propagate<ModelExecution>(found);
@@ -118,6 +124,12 @@ common::Result<ModelExecution> ModelExecutionService::finishExecution(
     value.cacheCreationInputTokens = request.cacheCreationInputTokens;
     value.cacheReadInputTokens = request.cacheReadInputTokens;
     value.cacheCreationDuration = request.cacheCreationDuration;
+    if (request.unrecordedUsageTurns > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return common::Result<ModelExecution>::failure(executionError(
+            "model_execution.invalid_usage_gap", "The unrecorded-usage turn count is outside the durable range"));
+    }
+    value.unrecordedUsageTurns = request.unrecordedUsageTurns;
+    value.priceDeclaration = request.priceDeclaration;
     const auto durationProblem = checkCacheCreationDurationUsage(
         value.cacheCreationInputTokens, value.cacheCreationDuration);
     if (durationProblem != CacheCreationDurationUsageProblem::None) {

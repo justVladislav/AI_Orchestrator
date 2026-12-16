@@ -6,7 +6,8 @@ and durable workflow execution.
 
 ## Main capabilities
 
-- OpenAI, Anthropic, and deterministic Mock provider paths.
+- OpenAI, Anthropic, same-computer OpenAI-compatible Chat Completions, and deterministic Mock provider paths.
+- Local agent sessions with per-model application-side tool admission, explicit Free pricing, local request limits and request-size advice.
 - Projects, Runs, Stages, Tasks, Artifacts, Chats, Comparison, profiles, drafts,
   analytics, and project memory.
 - Audited read/write workspace tools with bounded policies.
@@ -24,8 +25,9 @@ known limitations and release packaging.
 
 ## Persistence implementation
 
-SQLite implementations live in focused repository modules. The 1.0.2 database
-uses schema 75 and requires SQLite 3.44.0 or newer. See the
+SQLite implementations live in focused repository modules. Version 1.1.0 uses
+schema 79 and requires SQLite 3.44.0 or newer. Published 1.0.2 used schema 75;
+its executable refuses the upgraded schema. See the [1.1.0 upgrade guide](../../docs/releases/1.1.0.md) and the
 [SQLite implementation boundaries](sourceFiles/infrastructure/sqlite/README.md)
 for ownership of the shared connection, low-level SQL primitives, feature
 repositories and the checks required for structural moves.

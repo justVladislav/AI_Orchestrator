@@ -146,6 +146,11 @@ struct ProviderExecutionBudgetUsage {
     std::uint64_t grantedMaxTurns {0};
     bool usageAuthoritative {true};
     std::string stopCode;
+    // L4-h B1 (appended last): how many admitted provider turns MAY have been paid for but returned no usable usage (the request may have
+    // left the process and the answer was malformed, missing its usage, cut off or never arrived). Their tokens are NOT in the totals above
+    // and are not guessed: this counter only says that the totals understate the real spend. > 0 implies usageAuthoritative == false. It
+    // never decreases. Persisted as an optional key of the Run usage JSON (see SqliteRunRepository); the durable maximum is INT64_MAX.
+    std::uint64_t unrecordedUsageTurns {0};
 };
 
 // Result of admitting one provider turn for a reservation owner. Computed
@@ -273,7 +278,21 @@ public:
     // which a late response never replaces.
     [[nodiscard]] common::Result<void> completeProviderTurn(
         const models::TokenUsage& usage);
+    // L4-h B1: the same, for a response whose usage was EXPLICITLY reported by the provider (present and strictly valid). With
+    // usageExplicitlyReported == true a reported 0/0 is a KNOWN zero (a completed turn that spent nothing), not "usage unavailable"; every
+    // other check (cache breakdown, overflow, caps, persistence) is unchanged. false is exactly the overload above - an adapter that does not
+    // report this fact keeps the old rule that a 0/0 usage is unavailable.
+    [[nodiscard]] common::Result<void> completeProviderTurn(
+        const models::TokenUsage& usage, bool usageExplicitlyReported);
     void abandonProviderTurn() noexcept;
+    // L4-h B1: releases ONE in-flight request slot that the caller owns and records that the turn it carried MAY have been paid for with no
+    // usable usage: under the guard's mutex usageAuthoritative becomes false, unrecordedUsageTurns grows by one (turnsStarted is not
+    // rolled back, turnsCompleted and the token totals are not touched), the usage is persisted and ONLY THEN the slot is released and
+    // waiters are notified (on every path). Result::failure only when THIS call itself raised provider_budget.persistence_failed or
+    // provider_budget.usage_overflow (the counter would exceed INT64_MAX, the durable range; it never wraps); when the Run is already
+    // stopped the original stop code is kept, the persistence is best effort and the call succeeds. The caller must really own an admitted
+    // slot - a refused admission is never settled with this (it would release another worker's slot).
+    [[nodiscard]] common::Result<void> abandonUnrecordedProviderTurn();
     [[nodiscard]] common::Result<void> recordToolActivity(
         std::size_t calls,
         std::size_t returnedBytes);
@@ -289,6 +308,8 @@ private:
     [[nodiscard]] common::Result<void> checkActiveLocked(
         std::chrono::steady_clock::time_point now) const;
     [[nodiscard]] common::Result<void> persistLocked();
+    [[nodiscard]] common::Result<void> completeProviderTurnImpl(
+        const models::TokenUsage& usage, bool usageExplicitlyReported);
     [[nodiscard]] common::Result<void> stopLocked(
         std::string code,
         std::string message);

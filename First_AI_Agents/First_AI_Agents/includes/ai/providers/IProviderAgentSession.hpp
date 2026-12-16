@@ -233,6 +233,19 @@ public:
         std::vector<application::AgentToolResult> results,
         std::stop_token stopToken,
         std::optional<NextTurnToolPolicy> nextTurnPolicy = std::nullopt) = 0;
+
+    // L4-h B1: the facts of the LAST beginSession()/submitToolResults() call, valid only when that call returned a Result failure (or a
+    // terminal answer without usable usage - see ProviderAgentTurnResponse::dispatch). Consume-once: the first call after a begin/submit
+    // returns the facts, every further call returns {} until the next begin/submit, which starts a new set. The default is {} = Unspecified:
+    // "no fact", which keeps the previous behaviour and is never a proof that nothing was sent.
+    [[nodiscard]] virtual FailedTurnFacts takeFailedTurnFacts() noexcept { return {}; }
+
+    // D3-1: the size of the request body that the LAST beginSession()/submitToolResults() call prepared for its one POST (see
+    // RequestSizeFacts). Independent of takeFailedTurnFacts(): reading one never consumes the other. Consume-once: the first call after a
+    // begin/submit returns the fact (also when that call failed after the body was prepared, and also for a stop or a queue refusal that
+    // happened after that point), every further call returns {} until the next begin/submit, which starts a new set. A call that refused
+    // before a body existed leaves {} (available=false). The default is {}: "no fact" for every adapter that does not report it.
+    [[nodiscard]] virtual RequestSizeFacts takeRequestSizeFacts() noexcept { return {}; }
 };
 
 // ---------------------------------------------------------------------------
@@ -255,6 +268,19 @@ public:
     [[nodiscard]] virtual common::Result<std::unique_ptr<IProviderAgentSession>> createSession(
         const application::ProviderId& providerId,
         const std::string& providerKind) = 0;
+
+    // L4-h A2: the same, FOR a given model identity (the identity of the beginSession() request that follows). The default ignores
+    // `modelRef` and calls the two-argument overload, so every existing factory (the trusted real one, the unavailable one, test
+    // doubles) keeps its behaviour without implementing it. A factory that enforces per-model admission overrides this overload and
+    // refuses the two-argument one for kinds that need admission. Not pure virtual on purpose.
+    [[nodiscard]] virtual common::Result<std::unique_ptr<IProviderAgentSession>> createSession(
+        const application::ProviderId& providerId,
+        const std::string& providerKind,
+        const AgentSessionModelRef& modelRef)
+    {
+        static_cast<void>(modelRef);
+        return createSession(providerId, providerKind);
+    }
 };
 
 } // namespace ai::providers

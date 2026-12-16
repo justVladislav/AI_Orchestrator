@@ -125,6 +125,10 @@ struct ExecutionManifestPlannerRequest {
     // Model copy that later supplies the prices. 0 (the default) is flat pricing. Never read by
     // the budget guard.
     std::uint64_t longContextThresholdInputTokens {0};
+    // D3-2: the CONFIGURED context window (tokens) of the model that runs this planning session, from the same frozen Model copy as
+    // longContextThresholdInputTokens. 0 = not declared: no size advisory is produced, and no default window is ever assumed. Information
+    // only - it never limits, shortens or repairs a request.
+    std::uint64_t configuredContextWindowTokens {0};
 };
 
 // What planning concluded with. Meaningful only when the outcome succeeded:
@@ -237,6 +241,14 @@ struct ExecutionManifestPlannerOutcome {
     std::size_t totalToolCalls {0};
     std::size_t successfulInspectionCalls {0};
     std::size_t totalReturnedBytes {0};
+    // L4-h B1 (appended last): how many of THIS plan() call's provider turns (primary and repair together) may have been paid for but
+    // returned no usable usage (see AgentToolTurnLoopOutcome::unrecordedUsageTurns): `usage` does not contain them and no number is guessed.
+    // Counted locally for this outcome only and filled on every return path that went through fillEvidence.
+    std::uint64_t unrecordedUsageTurns {0};
+    // D3-2 (appended last, REPORT-ONLY): bounded, content-free request-size advisory lines ("planner attempt N: ...") for the local kinds, built
+    // from the numbers the adapter reported for the turns this plan() call really sent. It is NOT a normalization, rejection or finding: it never
+    // enters errorMessage, never causes a repair and changes no status, usage or disposition. A snapshot filled on every fillEvidence return.
+    std::vector<std::string> diagnosticWarnings;
 };
 
 // Runs the Lead Architect as an inspect-only agent. It advertises only the

@@ -205,7 +205,7 @@ Dialog {
     }
 
     // Everything the panel put here is dropped; the typed fields are cleared with it.
-    function reset() {
+    function resetPlanState() {
         dialog.quote = null
         dialog.errorText = ""
         dialog.files = []

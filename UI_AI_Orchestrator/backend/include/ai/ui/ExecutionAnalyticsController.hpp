@@ -26,6 +26,13 @@ class ExecutionAnalyticsController final : public QObject
     Q_PROPERTY(QString costText READ costText NOTIFY summaryChanged)
     Q_PROPERTY(qulonglong unknownPriceExecutionCount READ unknownPriceExecutionCount NOTIFY summaryChanged)
     Q_PROPERTY(bool priceIncomplete READ priceIncomplete NOTIFY summaryChanged)
+    // L4-h B2: provider turns whose usage was never recorded (a usage GAP, separate from an unset price). usageIncomplete says the
+    // token and cost totals are only what was recorded; the counts are how many executions / turns are affected;
+    // usageCountersSaturated says a gap counter hit its ceiling. The Backend decides all of it - QML never derives it from token numbers.
+    Q_PROPERTY(bool usageIncomplete READ usageIncomplete NOTIFY summaryChanged)
+    Q_PROPERTY(qulonglong unrecordedUsageExecutionCount READ unrecordedUsageExecutionCount NOTIFY summaryChanged)
+    Q_PROPERTY(qulonglong unrecordedUsageTurns READ unrecordedUsageTurns NOTIFY summaryChanged)
+    Q_PROPERTY(bool usageCountersSaturated READ usageCountersSaturated NOTIFY summaryChanged)
     Q_PROPERTY(qulonglong averageLatencyMs READ averageLatencyMs NOTIFY summaryChanged)
     Q_PROPERTY(QString scopeId READ scopeId NOTIFY summaryChanged)
 
@@ -45,6 +52,10 @@ public:
     [[nodiscard]] QString costText() const;
     [[nodiscard]] qulonglong unknownPriceExecutionCount() const noexcept;
     [[nodiscard]] bool priceIncomplete() const noexcept;
+    [[nodiscard]] bool usageIncomplete() const noexcept;
+    [[nodiscard]] qulonglong unrecordedUsageExecutionCount() const noexcept;
+    [[nodiscard]] qulonglong unrecordedUsageTurns() const noexcept;
+    [[nodiscard]] bool usageCountersSaturated() const noexcept;
     [[nodiscard]] qulonglong averageLatencyMs() const noexcept;
     [[nodiscard]] QString scopeId() const { return scopeId_; }
 

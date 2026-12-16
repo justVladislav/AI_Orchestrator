@@ -4,6 +4,7 @@
 #include "ai/application/conversations/CompactionCoverageTypes.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -68,17 +69,62 @@ struct ProjectCostAggregate {
         return ledger.unknownPriceExecutionCount + compaction.partialCount + compaction.unknownCount;
     }
 
+    // L4-h B2: a usage GAP of the ledger (provider turns whose usage was never recorded) is a different fact from an unset price, and it
+    // belongs to the ledger ONLY - a compaction record carries no gap marker, and none is invented here. incompletePriceCount() above keeps
+    // meaning "price only".
+    [[nodiscard]] constexpr bool usageIncomplete() const noexcept { return ledger.usageIncomplete(); }
+    [[nodiscard]] constexpr std::uint64_t unrecordedUsageExecutionCount() const noexcept { return ledger.unrecordedUsageExecutionCount; }
+    [[nodiscard]] constexpr std::uint64_t unrecordedUsageTurns() const noexcept { return ledger.unrecordedUsageTurns; }
+    // Items whose cost cannot be shown as an exact total for ANY reason: ledger rows with an unset price or a usage gap (a union, a row with
+    // both counts once) plus the compaction records that are partial or unknown. This NEW sum is bounded: every addition is checked before it
+    // is made, so it stops at UINT64_MAX (and usageCountersSaturated() says so) instead of wrapping to a small number. The older sums of this
+    // type (cost, tokens, evidence) are not touched by this.
+    [[nodiscard]] constexpr std::uint64_t incompleteCostCount() const noexcept
+    {
+        bool overflow = false;
+        return composedIncompleteCostCount(overflow);
+    }
+
+    // Some counter of this level reached the ceiling and stopped counting: the ledger's own new counters (usageCountersSaturated of the
+    // ExecutionAggregate) OR the combined count above. Metadata about the COUNTERS - it is not an unset price and it is not a proven gap
+    // (usageIncomplete() keeps meaning a ledger gap). Landing exactly on UINT64_MAX is not an overflow; one more is.
+    [[nodiscard]] constexpr bool usageCountersSaturated() const noexcept
+    {
+        bool overflow = false;
+        static_cast<void>(composedIncompleteCostCount(overflow));
+        return ledger.usageCountersSaturated || overflow;
+    }
+
     // The same four states and the same rules as ExecutionAggregate::priceState(), over the combined counters. With no
     // compaction record they are identical to it; a project with only compactions is NOT "none" just because it has no ledger
     // row. The state is about the PRICE of what was recorded, never about whether every operation was recorded.
     [[nodiscard]] constexpr ExecutionPriceState priceState() const noexcept
     {
         const auto evidence = pricingEvidenceCount();
-        const auto incomplete = incompletePriceCount();
+        const auto incomplete = incompleteCostCount();
         if (evidence == 0) return ExecutionPriceState::None;
-        if (incomplete == 0) return ExecutionPriceState::Known;
+        // A known compaction sum never hides a ledger usage gap (or a saturated counter): that is not a complete total.
+        if (incomplete == 0 && !usageCountersSaturated()) return ExecutionPriceState::Known;
         if (costMicros() > 0 || evidence > incomplete) return ExecutionPriceState::Partial;
         return ExecutionPriceState::Unknown;
+    }
+
+private:
+    // One addition that never wraps: past the ceiling it stays at UINT64_MAX and raises the flag.
+    [[nodiscard]] static constexpr std::uint64_t addBounded(std::uint64_t sum, std::uint64_t addend, bool& overflow) noexcept
+    {
+        // Parenthesised: a Windows header included first may define a max() macro.
+        constexpr auto ceiling = (std::numeric_limits<std::uint64_t>::max)();
+        if (addend > ceiling - sum) {
+            overflow = true;
+            return ceiling;
+        }
+        return sum + addend;
+    }
+    [[nodiscard]] constexpr std::uint64_t composedIncompleteCostCount(bool& overflow) const noexcept
+    {
+        const auto withPartial = addBounded(ledger.incompleteCostCount(), compaction.partialCount, overflow);
+        return addBounded(withPartial, compaction.unknownCount, overflow);
     }
 };
 

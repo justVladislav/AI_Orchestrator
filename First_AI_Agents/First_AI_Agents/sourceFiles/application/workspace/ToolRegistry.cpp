@@ -119,7 +119,10 @@ common::Result<ToolRegistry> ToolRegistry::createDefaultReadOnly()
             pathSchema),
         readTool(
             "workspace_read_file",
-            "Read a bounded UTF-8 text file below the workspace root",
+            "Read a bounded UTF-8 text file below the workspace root. The result is a "
+            "JSON object: its content field holds the file text; encoding, relativePath, "
+            "sizeBytes and truncated describe the read (truncated true means content is "
+            "not the whole file)",
             pathSchema),
         readTool(
             "workspace_search_text",

@@ -37,6 +37,11 @@ struct FinishModelExecutionRequest {
     std::uint64_t cacheCreationInputTokens {0};
     std::uint64_t cacheReadInputTokens {0};
     models::TokenUsage::CacheCreationDurationShare cacheCreationDuration;
+    // L4-h B1 (appended last): see ModelExecution::unrecordedUsageTurns. A value above INT64_MAX is refused, never narrowed or zeroed.
+    std::uint64_t unrecordedUsageTurns {0};
+    // L2-1 (appended last): see ModelExecution::priceDeclaration. Set by the cost site from the SAME Model copy that priced the usage
+    // (provenPriceDeclaration), never read from the catalog at finish time.
+    ModelPriceDeclaration priceDeclaration {ModelPriceDeclaration::Unspecified};
 };
 
 struct CreateQualityEvaluationRequest {

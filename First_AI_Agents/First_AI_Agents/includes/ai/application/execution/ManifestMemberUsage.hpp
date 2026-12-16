@@ -68,7 +68,18 @@ struct ManifestUsageTotals {
     std::uint64_t costMicros {0};
     std::uint64_t unknownPriceExecutions {0};
     bool saturated {false};
+    // L4-h B2 (appended after the existing fields): a usage gap is a different fact from an unknown price. Rows with
+    // unrecordedUsageTurns > 0 lost the usage of some provider turns, so their tokens and cost are only what was recorded.
+    //   unrecordedUsageExecutions  rows with a gap (a row counts once)
+    //   unrecordedUsageTurns       the sum of the lost turns, saturating
+    //   incompleteCostExecutions   rows whose cost is incomplete for either reason - a UNION, a row with both reasons counts once
+    std::uint64_t unrecordedUsageExecutions {0};
+    std::uint64_t unrecordedUsageTurns {0};
+    std::uint64_t incompleteCostExecutions {0};
 
+    // A gap exists in these rows. Deliberately NOT the saturated flag: that one may belong to money or token counters and says
+    // nothing about a missing turn.
+    [[nodiscard]] bool usageIncomplete() const noexcept { return unrecordedUsageExecutions > 0 || unrecordedUsageTurns > 0; }
     [[nodiscard]] ManifestUsagePriceState priceState() const noexcept;
     void addExecution(const ModelExecution& execution) noexcept;
     void add(const ManifestUsageTotals& other) noexcept;

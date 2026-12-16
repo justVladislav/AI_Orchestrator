@@ -143,7 +143,15 @@ public:
         outputApprovals_ = source;
     }
 
+    // L4-h A2: when true, the route of every agent member of the Run (the lead Architect and the workers that run a session) is also
+    // checked against the per-model agent-tool admission policy at the moment the Run's routing is resolved - before StageStarted and before
+    // any provider work - so a Retry or a queued Run that never passed plan resolution refuses a revoked or stale permission with the
+    // policy's own agent_admission.* code. Default false (the old behaviour exactly). Set once while the runtime is composed, before any
+    // concurrent use, like the setters above.
+    void setRequireAgentToolAdmission(bool required) noexcept { requireAgentToolAdmission_ = required; }
+
 private:
+    bool requireAgentToolAdmission_ {false};
     const IOutputApprovalPolicySource* outputApprovals_ {nullptr};
     ProjectReadinessService* projectReadiness_ {nullptr};
     const IVerificationScratchRootProvider* scratchProvider_ {nullptr};

@@ -23,11 +23,13 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <optional>
 #include <queue>
 #include <stop_token>
@@ -223,6 +225,17 @@ private:
 struct SessionCallLog {
     int beginCalls {0};
     int submitCalls {0};
+    // L4-h B1: how many times the Runner asked a session for its failed-turn facts.
+    int takeCalls {0};
+    // D3-1: how many times the Runner asked a session for its request-size fact.
+    int sizeTakeCalls {0};
+};
+
+// L4-h A2: what every session the factory handed out was begun with, in order: the identity (the three catalog values) and the user content
+// of the beginSession() request. The factory's own recording of the model reference each createSession() asked for is compared with it.
+struct BeginRecord {
+    std::vector<AgentSessionModelRef> refs;
+    std::vector<std::string> contents;
 };
 
 class ScriptedProviderAgentSession final : public IProviderAgentSession {
@@ -240,10 +253,44 @@ public:
     // When set, records the tool results of every submitToolResults() call - used to prove what
     // the Backend actually hands back to the model (for example a denied read's guidance).
     std::vector<std::vector<AgentToolResult>>* capturedResults {nullptr};
+    // Set by the factory when it hands the session out: records what the session was really begun with (A2).
+    BeginRecord* beginRecord {nullptr};
+    // L4-h B1: the facts left behind by each scripted FAILURE, in order (a failure with nothing queued leaves {} = Unspecified), and a set
+    // that was already pending before any call (stale facts the Runner must never take for a call it did not make).
+    std::queue<FailedTurnFacts> failureFacts;
+    std::optional<FailedTurnFacts> pending;
+
+    std::function<void()> takeCallHook;   // runs when the facts are asked for (arms a failure of the settlement's own write)
+
+    // D3-1: the size fact of each begin/submit call, in order (a call with nothing queued leaves none), and a fact that was already pending
+    // before any call (stale: the Runner must never take it for a call it did not make).
+    std::queue<RequestSizeFacts> sizeFacts;
+    std::optional<RequestSizeFacts> pendingSize;
+
+    RequestSizeFacts takeRequestSizeFacts() noexcept override
+    {
+        if (log != nullptr) ++log->sizeTakeCalls;
+        const RequestSizeFacts taken = pendingSize.value_or(RequestSizeFacts {});
+        pendingSize.reset();
+        return taken;
+    }
+
+    FailedTurnFacts takeFailedTurnFacts() noexcept override
+    {
+        if (takeCallHook) takeCallHook();
+        if (log != nullptr) ++log->takeCalls;
+        FailedTurnFacts taken = pending.value_or(FailedTurnFacts {});
+        pending.reset();
+        return taken;
+    }
 
     common::Result<ProviderAgentTurnResponse> beginSession(
         const ProviderAgentSessionRequest& request, std::stop_token) override
     {
+        if (beginRecord != nullptr) {
+            beginRecord->refs.push_back(agentSessionModelRefOf(request));
+            beginRecord->contents.push_back(request.userContent);
+        }
         if (log != nullptr) ++log->beginCalls;
         if (capturedBeginRequest != nullptr) *capturedBeginRequest = request;
         return nextResponse();
@@ -262,12 +309,22 @@ public:
 private:
     common::Result<ProviderAgentTurnResponse> nextResponse()
     {
+        if (!sizeFacts.empty()) {
+            pendingSize = sizeFacts.front();
+            sizeFacts.pop();
+        } else {
+            pendingSize.reset();
+        }
         if (responses.empty()) {
             return common::Result<ProviderAgentTurnResponse>::failure(
                 {"test.no_more_responses", "ScriptedProviderAgentSession ran out of responses"});
         }
         auto result = std::move(responses.front());
         responses.pop();
+        if (!result.success() && !failureFacts.empty()) {
+            pending = std::move(failureFacts.front());
+            failureFacts.pop();
+        }
         return result;
     }
 };
@@ -276,9 +333,28 @@ class ScriptedProviderAgentSessionFactory final : public IProviderAgentSessionFa
 public:
     std::queue<std::unique_ptr<ScriptedProviderAgentSession>> preparedSessions;
     int createCalls {0};
+    // L4-h A2: the production code asks for a session FOR a model identity (the three-argument overload); the two-argument overload stays
+    // the old boundary. Both count in createCalls, so every existing expectation keeps its meaning.
+    int twoArgumentCalls {0};
+    std::vector<AgentSessionModelRef> requestedRefs;
+    BeginRecord began;
 
     common::Result<std::unique_ptr<IProviderAgentSession>> createSession(
-        const ProviderId&, const std::string&) override
+        const ProviderId& providerId, const std::string& kind) override
+    {
+        ++twoArgumentCalls;
+        return create(providerId, kind);
+    }
+
+    common::Result<std::unique_ptr<IProviderAgentSession>> createSession(
+        const ProviderId& providerId, const std::string& kind, const AgentSessionModelRef& modelRef) override
+    {
+        requestedRefs.push_back(modelRef);
+        return create(providerId, kind);
+    }
+
+private:
+    common::Result<std::unique_ptr<IProviderAgentSession>> create(const ProviderId&, const std::string&)
     {
         ++createCalls;
         if (preparedSessions.empty()) {
@@ -288,9 +364,26 @@ public:
         }
         auto session = std::move(preparedSessions.front());
         preparedSessions.pop();
+        session->beginRecord = &began;
         return common::Result<std::unique_ptr<IProviderAgentSession>>::ok(std::move(session));
     }
 };
+
+// A2: every session was asked for with the model reference of the request it was then begun with - same three values, same order, and no
+// session was created through the two-argument overload.
+void requireModelRefsEqualBeginRequests(const ScriptedProviderAgentSessionFactory& factory, std::size_t expected)
+{
+    assert(factory.twoArgumentCalls == 0);
+    assert(factory.requestedRefs.size() == expected);
+    assert(factory.began.refs.size() == expected);
+    for (std::size_t i = 0; i < expected; ++i) {
+        assert(factory.requestedRefs[i].providerId == factory.began.refs[i].providerId);
+        assert(factory.requestedRefs[i].modelId == factory.began.refs[i].modelId);
+        assert(factory.requestedRefs[i].apiModelId == factory.began.refs[i].apiModelId);
+        assert(!factory.requestedRefs[i].providerId.empty() && !factory.requestedRefs[i].modelId.empty()
+            && !factory.requestedRefs[i].apiModelId.empty());
+    }
+}
 
 struct Fixture {
     TempDir tempDir;
@@ -522,6 +615,236 @@ void testToolEvidenceAndModelExecutionIdArePersistedAndReported()
     assert(persistedSession.totalReturnedBytes == outcome.totalReturnedBytes);
 }
 
+// ---- L4-h B1: the accounting of a failed provider turn ------------------------------------------------------------------------------------------
+// A session failure after the request was handed over keeps what is known: a reported usage is counted ONCE (outcome and shared guard) and
+// audited as a content-free "refused" row; an unknown one is a gap (counted in the outcome even without a guard); a provably unsent one only
+// releases the slot. Every expected number is a literal of the scripted facts.
+FailedTurnFacts maybeSentFacts(std::optional<std::pair<std::uint64_t, std::uint64_t>> usage = std::nullopt)
+{
+    FailedTurnFacts facts;
+    facts.dispatch = TurnDispatch::MaybeSent;
+    if (usage.has_value()) {
+        facts.reportedUsage = ai::models::TokenUsage {};
+        facts.reportedUsage->inputTokens = usage->first;
+        facts.reportedUsage->outputTokens = usage->second;
+    }
+    return facts;
+}
+
+std::unique_ptr<ScriptedProviderAgentSession> failingSession(
+    std::vector<ProviderAgentTurnResponse> turnsBefore, const std::string& code, FailedTurnFacts facts, SessionCallLog* log)
+{
+    auto session = std::make_unique<ScriptedProviderAgentSession>();
+    session->log = log;
+    for (auto& turn : turnsBefore) session->responses.push(common::Result<ProviderAgentTurnResponse>::ok(std::move(turn)));
+    session->responses.push(common::Result<ProviderAgentTurnResponse>::failure({code, "scripted failure"}));
+    session->failureFacts.push(std::move(facts));
+    return session;
+}
+
+std::shared_ptr<ProviderSessionBudgetGuard> roomyGuard(std::size_t maxConcurrent = 1)
+{
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 24;
+    policy.maxInputTokens = 1'000'000;
+    policy.maxOutputTokens = 1'000'000;
+    return std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, ProviderSessionBudgetGuard::PersistUsage {},
+        ProviderSessionBudgetGuard::Clock {}, maxConcurrent);
+}
+
+std::vector<AgentProviderTurn> auditedRows(Fixture& fx)
+{
+    const auto sessions = fx.toolSessions.listForRun("run-1");
+    assert(sessions.success() && sessions.value().size() == 1);
+    const auto turns = fx.toolSessions.listTurns(sessions.value().front().sessionId);
+    assert(turns.success());
+    return turns.value();
+}
+
+void testB1KnownUsageOfARefusedTurnIsCountedOnceAndAudited()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+    SessionCallLog log;
+    fx.sessionFactory.preparedSessions.push(
+        failingSession({}, "agent_session.tool_policy_violation", maybeSentFacts(std::make_pair<std::uint64_t, std::uint64_t>(37, 11)), &log));
+    auto request = makeRequest(workspace.path);
+    const auto guard = roomyGuard();
+    request.providerBudgetGuard = guard;
+    std::stop_source ss;
+    const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+    assert(!outcome.success && outcome.errorCode == "agent_session.tool_policy_violation");
+    assert(fx.sessionFactory.createCalls == 1 && !outcome.repairAttempted);
+    assert(outcome.usage.inputTokens == 37 && outcome.usage.outputTokens == 11 && outcome.unrecordedUsageTurns == 0);
+    const auto usage = guard->usage();
+    assert(usage.inputTokens == 37 && usage.outputTokens == 11 && usage.turnsCompleted == 1 && usage.usageAuthoritative && usage.unrecordedUsageTurns == 0 && usage.stopCode.empty());
+    assert(log.takeCalls == 1);
+    const auto rows = auditedRows(fx);
+    assert(rows.size() == 1 && rows[0].finishReason == "refused" && rows[0].callCount == 0 && rows[0].inputTokens == 37 && rows[0].outputTokens == 11);
+    assert(outcome.totalTurns == 1);
+}
+
+void testB1UnknownUsageIsAGapWithAndWithoutAGuardAndNoFictitiousRow()
+{
+    for (const bool withGuard : {false, true}) {
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        fx.sessionFactory.preparedSessions.push(failingSession({}, "provider.timeout", maybeSentFacts(), nullptr));
+        auto request = makeRequest(workspace.path);
+        const auto guard = roomyGuard();
+        if (withGuard) request.providerBudgetGuard = guard;
+        std::stop_source ss;
+        const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        assert(!outcome.success && outcome.errorCode == "provider.timeout");
+        assert(outcome.unrecordedUsageTurns == 1 && outcome.usage.inputTokens == 0 && outcome.usage.outputTokens == 0);
+        assert(auditedRows(fx).empty());
+        if (withGuard) {
+            const auto usage = guard->usage();
+            assert(usage.unrecordedUsageTurns == 1 && !usage.usageAuthoritative && usage.turnsCompleted == 0 && usage.inputTokens == 0);
+        }
+    }
+}
+
+void testB1AnUnknownSubmitFailureIsOneGapAndAnUnsentOneIsNone()
+{
+    {   // the second turn is lost: ONE gap, the first turn's 8/4 stays
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        SessionCallLog log;
+        fx.sessionFactory.preparedSessions.push(failingSession({toolUseResponse(0, "call-1")}, "provider.timeout", maybeSentFacts(), &log));
+        auto request = makeRequest(workspace.path);
+        const auto guard = roomyGuard();
+        request.providerBudgetGuard = guard;
+        std::stop_source ss;
+        const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        assert(!outcome.success && outcome.errorCode == "provider.timeout");
+        assert(outcome.unrecordedUsageTurns == 1 && guard->usage().unrecordedUsageTurns == 1);
+        assert(outcome.usage.inputTokens == 8 && outcome.usage.outputTokens == 4 && guard->usage().inputTokens == 8 && guard->usage().turnsCompleted == 1);
+        assert(log.takeCalls == 1);
+    }
+    {   // a provably unsent turn only releases its slot: no gap, the Run stays authoritative
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        FailedTurnFacts unsent;
+        unsent.dispatch = TurnDispatch::NotSent;
+        fx.sessionFactory.preparedSessions.push(failingSession({}, "provider.address_policy_refused", unsent, nullptr));
+        auto request = makeRequest(workspace.path);
+        const auto guard = roomyGuard();
+        request.providerBudgetGuard = guard;
+        std::stop_source ss;
+        const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        assert(!outcome.success && outcome.unrecordedUsageTurns == 0 && guard->usage().unrecordedUsageTurns == 0 && guard->usage().usageAuthoritative);
+    }
+    {   // an adapter that says nothing (Unspecified) keeps the previous behaviour: nothing counted
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        auto session = std::make_unique<ScriptedProviderAgentSession>();
+        session->responses.push(common::Result<ProviderAgentTurnResponse>::failure({"provider.timeout", "scripted failure"}));
+        fx.sessionFactory.preparedSessions.push(std::move(session));
+        auto request = makeRequest(workspace.path);
+        const auto guard = roomyGuard();
+        request.providerBudgetGuard = guard;
+        std::stop_source ss;
+        const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        assert(!outcome.success && outcome.unrecordedUsageTurns == 0 && guard->usage().unrecordedUsageTurns == 0 && guard->usage().usageAuthoritative);
+    }
+}
+
+void testB1ARepairKeepsThePrimaryNumbersAndAddsItsOwn()
+{
+    for (const bool known : {true, false}) {
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        auto primary = std::make_unique<ScriptedProviderAgentSession>();
+        primary->responses.push(common::Result<ProviderAgentTurnResponse>::ok(
+            stopResponse(0, "I can't create folders with read-only tools. Please run mkdir yourself.")));
+        fx.sessionFactory.preparedSessions.push(std::move(primary));
+        fx.sessionFactory.preparedSessions.push(failingSession({}, "agent_session.tool_policy_violation",
+            known ? maybeSentFacts(std::make_pair<std::uint64_t, std::uint64_t>(21, 4)) : maybeSentFacts(), nullptr));
+        auto request = makeRequest(workspace.path);
+        const auto guard = roomyGuard();
+        request.providerBudgetGuard = guard;
+        std::stop_source ss;
+        const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        assert(!outcome.success && outcome.repairAttempted && fx.sessionFactory.createCalls == 2);
+        if (known) {
+            assert(outcome.usage.inputTokens == 31 && outcome.usage.outputTokens == 9 && outcome.unrecordedUsageTurns == 0);   // 10/5 + 21/4
+            assert(guard->usage().inputTokens == 31 && guard->usage().outputTokens == 9);
+        } else {
+            assert(outcome.usage.inputTokens == 10 && outcome.usage.outputTokens == 5 && outcome.unrecordedUsageTurns == 1);   // the primary 10/5 stays
+            assert(guard->usage().unrecordedUsageTurns == 1);
+        }
+    }
+}
+
+void testB1AGuardRefusalOwnsNoSlotAndTakesNoFacts()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+    SessionCallLog log;
+    auto session = std::make_unique<ScriptedProviderAgentSession>();
+    session->log = &log;
+    session->pending = maybeSentFacts(std::make_pair<std::uint64_t, std::uint64_t>(99, 99));   // stale facts that belong to no call of this Runner
+    fx.sessionFactory.preparedSessions.push(std::move(session));
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 1;
+    auto guard = std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, ProviderSessionBudgetGuard::PersistUsage {},
+        ProviderSessionBudgetGuard::Clock {}, 2);
+    assert(guard->beginProviderTurn().success());   // another worker holds the only turn and one of two slots
+    auto request = makeRequest(workspace.path);
+    request.providerBudgetGuard = guard;
+    std::stop_source ss;
+    const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+    assert(!outcome.success && log.takeCalls == 0 && log.beginCalls == 0);
+    assert(outcome.unrecordedUsageTurns == 0 && outcome.usage.inputTokens == 0);
+    assert(guard->usage().unrecordedUsageTurns == 0 && guard->usage().inputTokens == 0);
+}
+
+void testB1APersistenceFailureOfTheSettlementReplacesTheSessionCode()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+    bool failing = false;
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 24;
+    auto guard = std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, [&](const ProviderExecutionBudgetUsage&) {
+        return failing ? common::Result<void>::failure({"persistence.write_failed", "disk"}) : common::Result<void>::ok();
+    });
+    auto session = failingSession({}, "provider.timeout", maybeSentFacts(), nullptr);
+    session->takeCallHook = [&] { failing = true; };   // arm the failure only for the settlement's own write (the admission persists first)
+    fx.sessionFactory.preparedSessions.push(std::move(session));
+    auto request = makeRequest(workspace.path);
+    request.providerBudgetGuard = guard;
+    std::stop_source ss;
+    const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+    assert(!outcome.success && outcome.errorCode == "provider_budget.persistence_failed");
+    assert(outcome.unrecordedUsageTurns == 1);
+}
+
 void testStopFinishReasonReturnsProposal()
 {
     Fixture fx;
@@ -543,6 +866,8 @@ void testStopFinishReasonReturnsProposal()
     assert(outcome.proposal.has_value());
     assert(outcome.proposal->state == ChangeSetState::ReadyForReview);
     assert(fx.sessionFactory.createCalls == 1);
+    // A2 site 1 (Runner primary session)
+    requireModelRefsEqualBeginRequests(fx.sessionFactory, 1);
 }
 
 // An empty changes[] is a legitimate "findings only, nothing to change"
@@ -902,6 +1227,61 @@ void testRepairPromptCorrectsCreateWithForbiddenHashField()
     assert(repaired.find("no hash field of any kind in this contract") != std::string::npos);
 }
 
+// L6-F1 (R3/R4): proposed_content is the desired file text and nothing else. Through the REAL runner, validator and proposal store, every
+// byte of the argument value arrives unchanged: a legitimate JSON text that looks like a workspace_read_file envelope is NOT unwrapped or
+// rejected, a real LF stays one LF and a literal backslash+n stays two characters, quotes, backslashes and Unicode survive, and no byte
+// is added. The expected texts are built here, independently of the store; the arguments are serialized by nlohmann (the transport).
+// This proves the product path does not rewrite content; it says nothing about what a model chooses to send.
+void testProposedContentBytesArriveUnchangedThroughTheRealRunnerAndStore()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+
+    const std::string backslash(1, static_cast<char>(0x5C));
+    const std::string seedLikeEnvelope = nlohmann::json {{"content", "SEED-LABEL\n"}, {"encoding", "utf-8"}, {"relativePath", "seed.txt"}, {"sizeBytes", 11}, {"truncated", false}}.dump();
+    const std::vector<std::pair<std::string, std::string>> wanted {
+        {"data/envelope-like.json", seedLikeEnvelope},                                   // legitimate JSON text: kept byte for byte, 3 keys of a read envelope inside
+        {"data/real-lf.txt", "first line\nsecond line\n"},                               // a real LF (0x0A), final LF kept
+        {"data/literal-backslash-n.txt", "a" + backslash + "nb"},                       // the two characters backslash, n - NOT a line break
+        {"data/quotes-and-backslashes.txt", "say \"hi\" " + backslash + backslash + " done " + backslash},
+        {"data/unicode.txt", std::string("caf\xC3\xA9 ") + "\xE4\xB8\xAD" + " " + "\xF0\x9F\x98\x80" + "\n"},
+        {"data/spaces.txt", "  leading and trailing  \n\n"},
+    };
+    nlohmann::json changes = nlohmann::json::array();
+    int index = 0;
+    for (const auto& [path, content] : wanted) {
+        changes.push_back(nlohmann::json {{"change_id", "c" + std::to_string(++index)}, {"operation", "create"}, {"relative_path", path}, {"source_path", nullptr}, {"proposed_content", content}});
+    }
+    const std::string arguments = nlohmann::json {{"schemaVersion", "proposal-submission.v2"}, {"summary", "Byte transport"}, {"changes", changes}}.dump();
+
+    auto session = std::make_unique<ScriptedProviderAgentSession>();
+    session->responses.push(common::Result<ProviderAgentTurnResponse>::ok(proposeChangeSetToolCallResponse(0, "call-1", arguments)));
+    fx.sessionFactory.preparedSessions.push(std::move(session));
+
+    std::stop_source ss;
+    const auto outcome = runner.run(makeRequest(workspace.path), ss.get_token(), nullptr, nullptr);
+    assert(outcome.success && outcome.proposal.has_value() && outcome.proposal->state == ChangeSetState::ReadyForReview);
+    assert(outcome.proposal->changes.size() == wanted.size());
+    for (std::size_t at = 0; at < wanted.size(); ++at) {
+        const auto& change = outcome.proposal->changes[at];
+        assert(change.relativePath == fs::path(wanted[at].first));
+        const auto stored = changeProposals.readProposedContent(outcome.proposal->changeSetId, change.changeId);
+        assert(stored.success());
+        // byte-exact and of exactly the expected length: nothing unwrapped, unescaped twice, trimmed or appended
+        assert(stored.value() == wanted[at].second && stored.value().size() == wanted[at].second.size());
+    }
+    // the two look-alikes are really different byte strings in the store: a real LF (1 byte) versus backslash+n (2 bytes)
+    const auto lf = changeProposals.readProposedContent(outcome.proposal->changeSetId, outcome.proposal->changes[1].changeId);
+    const auto literal = changeProposals.readProposedContent(outcome.proposal->changeSetId, outcome.proposal->changes[2].changeId);
+    assert(lf.success() && literal.success());
+    assert(lf.value().find('\n') != std::string::npos && literal.value().find('\n') == std::string::npos && literal.value().size() == 4);
+    // the workspace is untouched: a proposal, never a write
+    assert(!fs::exists(workspace.path / "data"));
+}
+
 // MANIFEST_EXECUTION_CORRECTNESS_FIX_PLAN.md Package 3, reproducing run
 // 29caea1c-b8d8-47bc-81ec-1b60c10e8d1c: the primary proposal is Rejected
 // while still containing a concrete, non-empty change (create README.md,
@@ -1055,6 +1435,9 @@ void testFormatErrorTriggersOneRepairRetry()
     assert(outcome.proposal.has_value());
     assert(outcome.proposal->state == ChangeSetState::ReadyForReview);
     assert(fx.sessionFactory.createCalls == 2);
+    // A2 sites 1 + 3 (Runner primary and the rejected-proposal repair session)
+    requireModelRefsEqualBeginRequests(fx.sessionFactory, 2);
+    assert(fx.sessionFactory.began.contents[1].find("Call the propose_change_set tool now") != std::string::npos);
     assert(repairLog.beginCalls == 1);
 }
 
@@ -1554,6 +1937,9 @@ void testMissingInspectOutputRepairsToConcreteCreateProposal()
     assert(outcome.proposal->state == ChangeSetState::ReadyForReview);
     assert(!outcome.workerNoChanges.has_value());
     assert(fx.sessionFactory.createCalls == 2);
+    // A2 sites 1 + 2 (Runner primary and the typed terminal repair session)
+    requireModelRefsEqualBeginRequests(fx.sessionFactory, 2);
+    assert(fx.sessionFactory.began.contents[1].find("One bounded terminal repair") != std::string::npos);
     assert(capturedRepairRequest.userContent.find(
         "worker_no_changes.required_output_missing") != std::string::npos);
     assert(capturedRepairRequest.userContent.find(
@@ -2310,6 +2696,9 @@ void testPlannedCreateRepairCannotReturnAnEmptyChangeSet()
     assert(!outcome.success && outcome.repairAttempted);
     assert(outcome.errorCode == kWorkerNoChangesPlannedCreateRequiredCode);
     assert(fx.sessionFactory.createCalls == 2);
+    // A2 (a second proof of site 3): the rejected-proposal repair of a planned create
+    requireModelRefsEqualBeginRequests(fx.sessionFactory, 2);
+    assert(fx.sessionFactory.began.contents[1].find("Call the propose_change_set tool now") != std::string::npos);
 }
 
 // A planned-create task still succeeds with a concrete proposal.
@@ -2557,6 +2946,8 @@ void testStopOnForcedRepairSessionTurnIsRejected()
     assert(outcome.repairAttempted);
     assert(outcome.errorCode == kWorkerForcedTerminalViolationCode);
     assert(fx.sessionFactory.createCalls == 2);
+    // A2: the repair session of a forced-terminal violation is also asked for with the identity of its begin request
+    requireModelRefsEqualBeginRequests(fx.sessionFactory, 2);
 }
 
 // Run 80f904ed (2026-10-20): a retry attempt spent the Run's turns on one-call-per-turn reads; its
@@ -2885,6 +3276,233 @@ void testSecretShapedProviderWordNeverReachesTheMessageOrTheStoredRecord()
     assert(stored.reasoningTokens == std::optional<std::uint64_t>(7000));
 }
 
+// ---- D3-1: the request-size advisory in the Runner ------------------------------------------------------------------------------------
+// A failure of these checks must END the process (the suite's own exit code is not the only judge), so they use their own requirement helper.
+void d3Require(bool condition, const char* what)
+{
+    if (!condition) {
+        std::cerr << "D3-1 FAIL: " << what << '\n';
+        std::abort();
+    }
+}
+
+// The window every D3 case compares with: reserved output (kAgentToolTurnLoopMaxOutputTokens) + the estimate of 3 000 000 body bytes, so a
+// body of that size is exactly Near (equality) and a larger one Exceeds; a 300-byte body is Within.
+constexpr std::uint64_t kD3Reserved = kAgentToolTurnLoopMaxOutputTokens;
+constexpr std::uint64_t kD3Window = kD3Reserved + 8 + 1'000'000;
+RequestSizeFacts d3Within(std::uint64_t turn) { return RequestSizeFacts {true, 300, turn}; }
+RequestSizeFacts d3Near(std::uint64_t turn) { return RequestSizeFacts {true, 3'000'000, turn}; }
+RequestSizeFacts d3Exceeds(std::uint64_t turn) { return RequestSizeFacts {true, 6'000'000, turn}; }
+
+std::unique_ptr<ScriptedProviderAgentSession> d3Session(
+    std::vector<ProviderAgentTurnResponse> turns, std::vector<RequestSizeFacts> sizes, SessionCallLog* log)
+{
+    auto session = std::make_unique<ScriptedProviderAgentSession>();
+    session->log = log;
+    for (auto& turn : turns) session->responses.push(common::Result<ProviderAgentTurnResponse>::ok(std::move(turn)));
+    for (const auto& size : sizes) session->sizeFacts.push(size);
+    return session;
+}
+
+bool d3Has(const std::string& text, const char* part)
+{
+    return text.find(part) != std::string::npos;
+}
+
+// A worker with two turns: the second request reaches Near (equality with the window); the first stays Within. The advisory adds ONE line
+// AFTER the lost-record line and changes nothing else: the same status, error text, usage, turns and proposal as a run without the facts.
+void testD3NearLineComesAfterTheLostRecordLineAndChangesNothingElse()
+{
+    const auto runOnce = [](bool refuseRecords, bool advised) {
+        Fixture fx;
+        TempDir workspace;
+        fx.toolSessions.failTurnInserts = refuseRecords;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        SessionCallLog log;
+        fx.sessionFactory.preparedSessions.push(d3Session({toolUseResponse(0, "call-1"), stopResponse(1, kSimpleProposal)},
+            advised ? std::vector<RequestSizeFacts> {d3Within(0), d3Near(1)} : std::vector<RequestSizeFacts> {}, &log));
+        auto request = makeRequest(workspace.path);
+        request.providerKind = "local";
+        if (advised) request.configuredContextWindowTokens = kD3Window;
+        std::stop_source ss;
+        auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        d3Require(log.beginCalls == 1 && log.submitCalls == 1 && log.sizeTakeCalls == 2, "one begin, one submit, one size read per real call");
+        return outcome;
+    };
+    for (const bool refuse : {false, true}) {
+        const auto control = runOnce(refuse, false);
+        const auto advised = runOnce(refuse, true);
+        d3Require(control.success && advised.success && advised.errorCode == control.errorCode && advised.errorMessage == control.errorMessage,
+            "the status and the error text are untouched");
+        d3Require(advised.usage.inputTokens == control.usage.inputTokens && advised.usage.outputTokens == control.usage.outputTokens
+                      && advised.totalTurns == control.totalTurns && advised.totalToolCalls == control.totalToolCalls
+                      && advised.unrecordedUsageTurns == control.unrecordedUsageTurns,
+            "usage, turns and calls are untouched");
+        d3Require(advised.proposal.has_value() && advised.proposal->state == ChangeSetState::ReadyForReview, "the proposal is untouched");
+        if (!refuse) {
+            d3Require(control.diagnosticWarnings.empty(), "no facts, no line");
+            d3Require(advised.diagnosticWarnings.size() == 1 && d3Has(advised.diagnosticWarnings[0], "is near the configured context window"),
+                "exactly one Near line");
+            d3Require(d3Has(advised.diagnosticWarnings[0], "not measured") && d3Has(advised.diagnosticWarnings[0], "Not blocked"), "the line says approximate and not blocked");
+        } else {
+            d3Require(control.diagnosticWarnings.size() == 1 && d3Has(control.diagnosticWarnings[0], "record not stored"), "the lost-record line alone without facts");
+            d3Require(advised.diagnosticWarnings.size() == 2, "the lost-record line and the Near line: both are kept");
+            d3Require(d3Has(advised.diagnosticWarnings[0], "record not stored") && advised.diagnosticWarnings[0] == control.diagnosticWarnings[0],
+                "the lost-record line comes first and is unchanged");
+            d3Require(d3Has(advised.diagnosticWarnings[1], "is near the configured context window"), "the Near line comes second");
+            d3Require(!d3Has(advised.errorMessage, "context window"), "the size line never enters the error text");
+        }
+    }
+}
+
+// A failed second call keeps its size fact: Near on the first request, Exceeds on the second (which fails): two lines, the failure and its
+// settlement unchanged. The fact is read for the failed call too.
+void testD3AFailedCallKeepsItsSizeFactAndTheSettlementIsUnchanged()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+    SessionCallLog log;
+    auto session = failingSession({toolUseResponse(0, "call-1")}, "provider.timeout", maybeSentFacts(), &log);
+    session->sizeFacts.push(d3Near(0));
+    session->sizeFacts.push(d3Exceeds(1));
+    fx.sessionFactory.preparedSessions.push(std::move(session));
+    auto request = makeRequest(workspace.path);
+    request.providerKind = "openai_compatible";
+    request.configuredContextWindowTokens = kD3Window;
+    const auto guard = roomyGuard();
+    request.providerBudgetGuard = guard;
+    std::stop_source ss;
+    const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+    d3Require(!outcome.success && outcome.errorCode == "provider.timeout", "the failure keeps its code");
+    d3Require(outcome.unrecordedUsageTurns == 1 && guard->usage().unrecordedUsageTurns == 1, "the gap of the lost turn is counted exactly as before");
+    d3Require(outcome.usage.inputTokens == 8 && outcome.usage.outputTokens == 4, "the first turn's usage stays");
+    d3Require(log.takeCalls == 1 && log.sizeTakeCalls == 2, "the failed-turn facts once, the size fact for BOTH real calls");
+    d3Require(outcome.diagnosticWarnings.size() == 2, "a Near line and an Exceeds line");
+    d3Require(d3Has(outcome.diagnosticWarnings[0], "is near the configured") && d3Has(outcome.diagnosticWarnings[1], "exceeds the configured"), "in that order");
+}
+
+// The settlement of a failed turn may itself fail (the budget guard's write): that early return happens AFTER the size fact was read.
+void testD3SizeFactIsReadBeforeASettlementEarlyReturn()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+    bool failing = false;
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 24;
+    auto guard = std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, [&](const ProviderExecutionBudgetUsage&) {
+        return failing ? common::Result<void>::failure({"persistence.write_failed", "disk"}) : common::Result<void>::ok();
+    });
+    SessionCallLog log;
+    auto session = failingSession({}, "provider.timeout", maybeSentFacts(), &log);
+    session->takeCallHook = [&] { failing = true; };
+    session->sizeFacts.push(d3Exceeds(0));
+    fx.sessionFactory.preparedSessions.push(std::move(session));
+    auto request = makeRequest(workspace.path);
+    request.providerKind = "local";
+    request.configuredContextWindowTokens = kD3Window;
+    request.providerBudgetGuard = guard;
+    std::stop_source ss;
+    const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+    d3Require(!outcome.success && outcome.errorCode == "provider_budget.persistence_failed" && outcome.unrecordedUsageTurns == 1, "the settlement failure still replaces the code");
+    d3Require(log.sizeTakeCalls == 1, "the size fact was read");
+    d3Require(outcome.diagnosticWarnings.size() == 1 && d3Has(outcome.diagnosticWarnings[0], "exceeds the configured"), "...and its line survives the early return");
+}
+
+// No line without a fact, without a declared window or for a cloud kind - and the fact is still consumed after every real call.
+void testD3NoLineWithoutAFactAWindowOrALocalKind()
+{
+    const auto run = [](const char* kind, std::uint64_t window, bool withFacts, int* sizeReads) {
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        SessionCallLog log;
+        fx.sessionFactory.preparedSessions.push(d3Session({toolUseResponse(0, "call-1"), stopResponse(1, kSimpleProposal)},
+            withFacts ? std::vector<RequestSizeFacts> {d3Exceeds(0), d3Exceeds(1)} : std::vector<RequestSizeFacts> {}, &log));
+        auto request = makeRequest(workspace.path);
+        request.providerKind = kind;
+        request.configuredContextWindowTokens = window;
+        std::stop_source ss;
+        const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        *sizeReads = log.sizeTakeCalls;
+        d3Require(outcome.success && outcome.proposal.has_value(), "the run itself succeeds in every case");
+        return outcome.diagnosticWarnings;
+    };
+    int reads = 0;
+    d3Require(run("local", kD3Window, false, &reads).empty() && reads == 2, "no size fact (an adapter that reports none): no line, no 'fits' either");
+    d3Require(run("local", 0, true, &reads).empty() && reads == 2, "a window of 0 (not declared): no line");
+    d3Require(run("openai", kD3Window, true, &reads).empty() && reads == 2, "a cloud kind: no line");
+    d3Require(run("local", kD3Window, true, &reads).size() == 1 && reads == 2, "control: the same facts with a local kind and a window give the one Exceeds line");
+}
+
+// A refused admission makes no session call: no size fact is read and a stale one is never attributed to a new turn.
+void testD3RefusedAdmissionReadsNoSizeFact()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+    SessionCallLog log;
+    auto session = std::make_unique<ScriptedProviderAgentSession>();
+    session->log = &log;
+    session->pendingSize = d3Exceeds(7);   // a stale fact that belongs to no call of this Runner
+    fx.sessionFactory.preparedSessions.push(std::move(session));
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 1;
+    auto guard = std::make_shared<ProviderSessionBudgetGuard>(policy, ProviderExecutionBudgetUsage {}, ProviderSessionBudgetGuard::PersistUsage {},
+        ProviderSessionBudgetGuard::Clock {}, 2);
+    d3Require(guard->beginProviderTurn().success(), "another worker holds the only turn");
+    auto request = makeRequest(workspace.path);
+    request.providerKind = "local";
+    request.configuredContextWindowTokens = kD3Window;
+    request.providerBudgetGuard = guard;
+    std::stop_source ss;
+    const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+    d3Require(!outcome.success && log.beginCalls == 0 && log.takeCalls == 0 && log.sizeTakeCalls == 0, "no session call, no fact read");
+    d3Require(outcome.diagnosticWarnings.empty(), "no line for a turn that never existed");
+}
+
+// A repair session is a NEW session with its own accumulator: both sessions reach Near, so there are two lines (one each), and the repair
+// result is the same as without the advisory.
+void testD3ARepairSessionHasItsOwnAccumulator()
+{
+    Fixture fx;
+    TempDir workspace;
+    auto toolExecution = fx.makeToolExecution();
+    auto changeProposals = fx.makeChangeProposals();
+    AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+    SessionCallLog primaryLog;
+    SessionCallLog repairLog;
+    fx.sessionFactory.preparedSessions.push(d3Session(
+        {stopResponse(0, "I can't create folders with read-only tools. Please run mkdir yourself.")}, {d3Near(0)}, &primaryLog));
+    fx.sessionFactory.preparedSessions.push(d3Session(
+        {proposeChangeSetToolCallResponse(0, "call-1",
+            R"({"schemaVersion":"proposal-submission.v2","summary":"Add a notes file.","changes":[{)"
+            R"("change_id":"create-notes","operation":"create",)"
+            R"("relative_path":"NOTES.md","source_path":null,"proposed_content":"notes"}]})")},
+        {d3Near(0)}, &repairLog));
+    auto request = makeRequest(workspace.path);
+    request.providerKind = "local";
+    request.configuredContextWindowTokens = kD3Window;
+    std::stop_source ss;
+    const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+    d3Require(outcome.success && outcome.repairAttempted && fx.sessionFactory.createCalls == 2, "the repair ran and succeeded as before");
+    d3Require(primaryLog.sizeTakeCalls == 1 && repairLog.sizeTakeCalls == 1, "each session's own fact was read once");
+    d3Require(outcome.diagnosticWarnings.size() == 2 && d3Has(outcome.diagnosticWarnings[0], "is near the configured")
+                  && outcome.diagnosticWarnings[0] == outcome.diagnosticWarnings[1],
+        "one Near line per session: the repair session's own Near is not swallowed by the primary one");
+}
+
 } // namespace
 
 int runAgentToolTurnLoopRunnerTests()
@@ -2918,6 +3536,18 @@ int runAgentToolTurnLoopRunnerTests()
     testRepairSessionIsChargedToTheRepairOwnerAndReturnsThePrimaryLeftover();
     testScopedProposalToolSchemaAdvertisesOnlyFrozenWritePaths();
     testToolEvidenceAndModelExecutionIdArePersistedAndReported();
+    testB1KnownUsageOfARefusedTurnIsCountedOnceAndAudited();
+    testB1UnknownUsageIsAGapWithAndWithoutAGuardAndNoFictitiousRow();
+    testB1AnUnknownSubmitFailureIsOneGapAndAnUnsentOneIsNone();
+    testB1ARepairKeepsThePrimaryNumbersAndAddsItsOwn();
+    testB1AGuardRefusalOwnsNoSlotAndTakesNoFacts();
+    testD3NearLineComesAfterTheLostRecordLineAndChangesNothingElse();
+    testD3AFailedCallKeepsItsSizeFactAndTheSettlementIsUnchanged();
+    testD3SizeFactIsReadBeforeASettlementEarlyReturn();
+    testD3NoLineWithoutAFactAWindowOrALocalKind();
+    testD3RefusedAdmissionReadsNoSizeFact();
+    testD3ARepairSessionHasItsOwnAccumulator();
+    testB1APersistenceFailureOfTheSettlementReplacesTheSessionCode();
     testStopFinishReasonReturnsProposal();
     testEmptyChangesArrayAfterRealInspectionSucceeds();
     testZeroToolNoChangesNeededIsRejectedAsMissingEvidence();
@@ -2927,6 +3557,7 @@ int runAgentToolTurnLoopRunnerTests()
     testRepairPromptPreservesOriginalAllocationAndAllFindings();
     testRepairPromptCorrectsCreateWithForbiddenHashField();
     testRepairAbandoningRejectedChangesFailsInstead();
+    testProposedContentBytesArriveUnchangedThroughTheRealRunnerAndStore();
     testToolUseThenStop();
     testMaxTurnsBudgetFailsClosed();
     testRunWideBudgetPreventsWorkerThirteenthProviderRequest();

@@ -11,17 +11,6 @@ common::Error error(std::string code, std::string message)
     return {std::move(code), std::move(message)};
 }
 
-UpdateProviderRequest requestFromProvider(const Provider& provider, std::optional<std::string> credentialReference)
-{
-    UpdateProviderRequest request;
-    request.id = provider.id;
-    request.name = provider.name;
-    request.kind = provider.kind;
-    request.baseUrl = provider.baseUrl;
-    request.credentialReference = std::move(credentialReference);
-    return request;
-}
-
 } // namespace
 
 CredentialManagementService::CredentialManagementService(ICredentialStore& store, ProviderCatalogService& catalog)
@@ -41,6 +30,14 @@ std::string CredentialManagementService::referenceFor(const ProviderId& provider
 common::Result<void> CredentialManagementService::setCredential(
     const ProviderId& providerId, const std::string& secret)
 {
+    // The outer area of the whole operation (rule M): it opens before the secret is written and closes after the last step
+    // - the metadata update, a failed update's rollback included. The nested setCredentialReference opens its own scope of
+    // the same gate, so the provider stays mutating until this one closes.
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = catalog_.openMutationScope(scope, providerId)) {
+        return common::Result<void>::failure(*exhausted);
+    }
+
     const auto found = catalog_.findProvider(providerId);
     if (!found.success()) {
         return common::Result<void>::failure(*found.error());
@@ -55,7 +52,9 @@ common::Result<void> CredentialManagementService::setCredential(
         return common::Result<void>::failure(*stored.error());
     }
 
-    const auto updated = catalog_.updateProvider(requestFromProvider(*found.value(), reference));
+    // Only the reference changes: a name/address edited while the secret was being stored is not overwritten with the copy
+    // read above.
+    const auto updated = catalog_.setCredentialReference(providerId, reference);
     if (!updated.success()) {
         // Roll back the just-written secret so status() cannot report
         // Configured for metadata that never actually committed.
@@ -67,6 +66,11 @@ common::Result<void> CredentialManagementService::setCredential(
 
 common::Result<void> CredentialManagementService::removeCredential(const ProviderId& providerId)
 {
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = catalog_.openMutationScope(scope, providerId)) {
+        return common::Result<void>::failure(*exhausted);
+    }
+
     const auto found = catalog_.findProvider(providerId);
     if (!found.success()) {
         return common::Result<void>::failure(*found.error());
@@ -86,7 +90,7 @@ common::Result<void> CredentialManagementService::removeCredential(const Provide
         return common::Result<void>::failure(*removed.error());
     }
 
-    const auto updated = catalog_.updateProvider(requestFromProvider(*found.value(), std::nullopt));
+    const auto updated = catalog_.setCredentialReference(providerId, std::nullopt);
     if (!updated.success()) {
         return common::Result<void>::failure(error(
             "credential.metadata_clear_failed",

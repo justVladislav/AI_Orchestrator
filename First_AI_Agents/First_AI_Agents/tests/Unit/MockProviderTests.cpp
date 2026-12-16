@@ -107,6 +107,9 @@ int runTests(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "--manual-handoff-read-model-only") {
         return runManifestVerificationManualHandoffReadModelServiceTests();
     }
+    if (argc == 2 && std::string(argv[1]) == "--manifest-apply-gate-only") {
+        return runManifestApplyVerificationGateTests();
+    }
     if (argc == 2 && std::string(argv[1]) == "--provider-budget-only") {
         return runProviderExecutionBudgetTests();
     }

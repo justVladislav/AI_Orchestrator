@@ -175,7 +175,10 @@ Rectangle {
                         Text {
                             objectName: "providerTokensLabel"
                             Layout.minimumWidth: implicitWidth
-                            text: qsTr("%1 tokens").arg(providerRow.modelData.tokensLabel)
+                            // A usage gap makes the number only what was recorded; without one the text is unchanged.
+                            text: providerRow.modelData.usageIncomplete === true
+                                  ? qsTr("%1 tokens recorded").arg(providerRow.modelData.tokensLabel)
+                                  : qsTr("%1 tokens").arg(providerRow.modelData.tokensLabel)
                             color: chart.colors.textMuted
                             font.pixelSize: chart.hostWindow.dp(9)
                         }
@@ -202,6 +205,18 @@ Rectangle {
                         Layout.fillWidth: true
                         text: qsTr("%1 memory compactions").arg(providerRow.modelData.compactionCount)
                         color: chart.colors.textMuted
+                        font.pixelSize: chart.hostWindow.dp(9)
+                        wrapMode: Text.WordWrap
+                    }
+
+                    // L4-h B2: this provider has provider turns whose usage was never recorded - independent of any unset price.
+                    Text {
+                        objectName: "providerUsageIncompleteLabel"
+                        visible: providerRow.modelData.usageIncomplete === true
+                        Layout.fillWidth: true
+                        text: qsTr("Token usage incomplete. Some provider turns have no recorded usage. Token and cost totals are incomplete.")
+                        textFormat: Text.PlainText
+                        color: chart.colors.warning
                         font.pixelSize: chart.hostWindow.dp(9)
                         wrapMode: Text.WordWrap
                     }

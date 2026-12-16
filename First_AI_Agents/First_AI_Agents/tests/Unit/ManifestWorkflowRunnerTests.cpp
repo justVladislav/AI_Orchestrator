@@ -56,6 +56,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1067,8 +1068,14 @@ struct Harness {
 
     Provider makeProvider(const char* name, const char* kind = "openai")
     {
+        // "local" and "openai_compatible" carry a configurable address that the catalog validates (loopback only);
+        // the fixed-endpoint kinds keep the old placeholder. Kinds are compared by value, not by pointer.
+        const std::string_view kindText {kind};
+        const char* baseUrl = (kindText == "local" || kindText == "openai_compatible")
+            ? "http://localhost:11434/v1"
+            : "https://example.invalid";
         const auto created = catalog.createProvider(
-            {name, kind, "https://example.invalid", true, std::nullopt});
+            {name, kind, baseUrl, true, std::nullopt});
         require(created.success(), "provider");
         return *catalog.findProvider(created.value()).value();
     }
@@ -1363,10 +1370,17 @@ void testManifestWorkflowRunsEndToEndAndCompletes()
     require(verification.success(), "Could not read the persisted verification record");
     require(verification.value().find("## Proposal safety and schema validation\n\nStatus: passed")
                 != std::string::npos
-            && verification.value().find("## Combined build, lint, and test verification\n\nStatus: passed")
+            && verification.value().find("## Build and lint check results\n\nStatus: not_run\n\n"
+                                         "No build or lint command checks were declared.")
                 != std::string::npos
-            && verification.value().find("## Acceptance-criteria verification\n\nStatus: passed")
+            && verification.value().find("## Declared Backend check results\n\nStatus: passed\n"
+                                         "These results cover the declared Backend checks only; they do not prove "
+                                         "every natural-language acceptance criterion.")
                 != std::string::npos
+            && verification.value().find("Path existence only; file contents were not checked.")
+                != std::string::npos
+            && verification.value().find("Combined build, lint, and test verification") == std::string::npos
+            && verification.value().find("Acceptance-criteria verification") == std::string::npos
             && verification.value().find("Baseline fingerprint:") != std::string::npos
             && verification.value().find(*taskView.changeSetId) != std::string::npos,
         "Verification record lost one of its independent statuses or candidate identity");
@@ -3312,6 +3326,83 @@ void testAFailedBuildWithoutARepairWaveNamesTheReasonInThePersistedReport()
         ("The persisted report must say why no repair session was opened: " + content.value()).c_str());
     require(content.value().find("Status: failed") != std::string::npos,
         "The failure itself must still be reported unchanged");
+    // L6-F1 (R7): a declared command-backed check keeps its REAL kind and status in the report; the "no command check" sentence belongs
+    // to a verification that declared none and must not appear here.
+    require(content.value().find("## Build and lint check results\n\nStatus: failed") != std::string::npos
+            && content.value().find("/ cmake_build: failed") != std::string::npos
+            && content.value().find("No build or lint command checks were declared.") == std::string::npos,
+        ("A failed declared build check must be reported with its real status: " + content.value()).c_str());
+}
+
+// L6-F1 (R7): the same declared build check, passing: the report names the real kind and status. It states what the check reported and
+// nothing about tests; the scope sentence about declared checks stays.
+void testAPassedBuildCheckKeepsItsRealKindAndStatusInThePersistedReport()
+{
+    Harness harness;
+    giveWorkspaceAnExistingCmakePreset(harness);
+    const auto provider = harness.makeProvider("Manifest Provider");
+    const auto model = harness.makeModel(provider.id, "manifest-model");
+    StageModelAssignment architect {"architect", provider.id, model.id, 5000ms};
+    const auto profile = harness.profileService.createProfile(
+        {"Manifest Profile", kExecutionManifestWorkflowId, true, {architect}});
+    require(profile.success(), "Could not create manifest-workflow profile");
+    const auto project = harness.makeProject();
+
+    auto plannerSession = std::make_unique<ScriptedProviderAgentSession>();
+    plannerSession->responses.push(common::Result<ProviderAgentTurnResponse>::ok(
+        toolCallResponse("submit-1", kSubmitExecutionManifestDraftToolName,
+            cmakeBuildManifestSubmission("local-qt-debug"))));
+    harness.sessionFactory.preparedSessions.push(std::move(plannerSession));
+    auto workerSession = std::make_unique<ScriptedProviderAgentSession>();
+    workerSession->responses.push(common::Result<ProviderAgentTurnResponse>::ok(
+        stopResponse(proposalSubmission("qml/components/navigation/AppSidebar.qml"))));
+    harness.sessionFactory.preparedSessions.push(std::move(workerSession));
+
+    ManifestVerificationCommandOutcome presetListOutcome;
+    presetListOutcome.started = true;
+    presetListOutcome.exitCode = 0;
+    presetListOutcome.boundedOutput =
+        "Available configure presets:\n\n  \"local-qt-debug\"   - Desktop Qt 6.11.1 Debug\n";
+    harness.verificationCommandRunner.outcomes.push_back(presetListOutcome);
+    presetListOutcome.boundedOutput =
+        "Available build presets:\n\n  \"local-qt-debug\"   - Desktop Qt 6.11.1 Debug\n";
+    harness.verificationCommandRunner.outcomes.push_back(presetListOutcome);
+    ManifestVerificationCommandOutcome configureOutcome;
+    configureOutcome.started = true;
+    configureOutcome.exitCode = 0;
+    ManifestVerificationCommandOutcome passingBuild;
+    passingBuild.started = true;
+    passingBuild.exitCode = 0;
+    passingBuild.boundedOutput = "[1/1] Linking\n";
+    harness.verificationCommandRunner.outcomes.push_back(configureOutcome);
+    harness.verificationCommandRunner.outcomes.push_back(passingBuild);
+
+    StartRunRequest request;
+    request.projectId = project.id;
+    request.title = "Manifest run with a passing declared build";
+    request.task = "Add a navigation component";
+    request.executionProfileId = profile.value();
+    const auto started = harness.orchestration.startRun(request);
+    require(started.success(), "Could not start manifest-workflow run");
+
+    const auto finished = waitForTerminalRun(harness.runs, started.value());
+    require(finished.status == RunStatus::Completed,
+        ("A passing declared build must let the Run complete: " + finished.errorMessage).c_str());
+    const auto artifacts = harness.artifactService.listArtifacts(started.value());
+    require(artifacts.success(), "Could not list the artifacts");
+    const auto report = std::find_if(artifacts.value().begin(), artifacts.value().end(),
+        [](const Artifact& artifact) { return artifact.name == "manifest-verification.md"; });
+    require(report != artifacts.value().end(), "The verification report must be persisted");
+    const auto content = harness.artifactService.getArtifactContent(report->id);
+    require(content.success()
+            && content.value().find("## Build and lint check results\n\nStatus: passed") != std::string::npos
+            && content.value().find("/ cmake_build: passed") != std::string::npos
+            && content.value().find("No build or lint command checks were declared.") == std::string::npos
+            && content.value().find("These results cover the declared Backend checks only; they do not prove "
+                                    "every natural-language acceptance criterion.") != std::string::npos
+            && content.value().find("Acceptance-criteria verification") == std::string::npos,
+        ("A passed declared build check must keep its real kind and status in the report: "
+            + (content.success() ? content.value() : std::string("<unreadable>"))).c_str());
 }
 
 // The verification identity is serialised STRICTLY: a string that is not UTF-8 is an error, never silently repaired. When a
@@ -3387,6 +3478,19 @@ void testAnUnserialisableVerificationIdentityFailsTheRunAndLeavesNoIdentityArtif
                 return artifact.name == "manifest-verification.md";
             }),
         "The readable verification report must still be recorded");
+    // L6-F1 (R7): a build that could not even start is not an executed build: its status stays what the check reported.
+    {
+        const auto readable = std::find_if(artifacts.value().begin(), artifacts.value().end(), [](const Artifact& artifact) {
+            return artifact.name == "manifest-verification.md";
+        });
+        const auto readableText = harness.artifactService.getArtifactContent(readable->id);
+        require(readableText.success()
+                && readableText.value().find("/ cmake_build: not_verifiable") != std::string::npos
+                && readableText.value().find("/ cmake_build: passed") == std::string::npos
+                && readableText.value().find("No build or lint command checks were declared.") == std::string::npos,
+            ("A build that could not start must not be shown as passed or as absent: "
+                + (readableText.success() ? readableText.value() : std::string("<unreadable>"))).c_str());
+    }
     require(std::none_of(artifacts.value().begin(), artifacts.value().end(), [](const Artifact& artifact) {
                 return artifact.name == "manifest-verification-identity.v1.json";
             }),
@@ -4352,7 +4456,7 @@ void testWorkerSummaryCannotSubstituteForMissingAcceptanceOutput()
                 "never proves build, lint, test, or acceptance success")
                 != std::string::npos
             && integrationRequest->userContent.find(
-                "## Acceptance-criteria verification\n\nStatus: failed")
+                "## Declared Backend check results\n\nStatus: failed")
                 != std::string::npos
             && integrationRequest->userContent.find(
                 "verification.required_output_missing") != std::string::npos,
@@ -4367,11 +4471,27 @@ void testWorkerSummaryCannotSubstituteForMissingAcceptanceOutput()
         "Failed required acceptance must still persist its verification record");
     const auto report = harness.artifactService.getArtifactContent(record->id);
     require(report.success()
-            && report.value().find("## Acceptance-criteria verification\n\nStatus: failed")
+            && report.value().find("## Declared Backend check results\n\nStatus: failed")
                 != std::string::npos
             && report.value().find("verification.required_output_missing")
                 != std::string::npos,
         "Verification record did not preserve the authoritative acceptance failure");
+    // L6-F1 (R5/R8): the missing required output stays a typed Failed with its diagnostic, the repaired Run shows BOTH combined
+    // verifications, and every one of them states the reach of its inspect_paths check - the honest scope never hides the failure.
+    const auto occurrences = [](const std::string& text, const std::string& part) {
+        std::size_t count = 0;
+        for (std::size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) ++count;
+        return count;
+    };
+    require(report.value().find("### Primary combined verification (before repair)") != std::string::npos
+            && report.value().find("### Final combined verification (after repair)") != std::string::npos
+            && occurrences(report.value(), "These results cover the declared Backend checks only; they do not prove "
+                                           "every natural-language acceptance criterion.") == 2
+            && occurrences(report.value(), "Path existence only; file contents were not checked.") == 2
+            && occurrences(report.value(), "/ inspect_paths: failed") == 2
+            && occurrences(report.value(), "No build or lint command checks were declared.") == 2
+            && report.value().find("Acceptance-criteria verification") == std::string::npos,
+        "The repaired verification report lost the scope statement, the inspect_paths limit or the failed check of one of its two groups");
 
     const auto runReportArtifact = std::find_if(
         artifacts.value().begin(), artifacts.value().end(), [](const Artifact& artifact) {
@@ -4392,7 +4512,9 @@ void testWorkerSummaryCannotSubstituteForMissingAcceptanceOutput()
             && runReport.value().find(
                 "A task status reports worker termination only") != std::string::npos
             && runReport.value().find(
-                "## Acceptance-criteria verification\n\nStatus: failed")
+                "## Declared Backend check results\n\nStatus: failed")
+                != std::string::npos
+            && runReport.value().find("Path existence only; file contents were not checked.")
                 != std::string::npos
             && runReport.value().find("verification.required_output_missing")
                 != std::string::npos
@@ -6651,6 +6773,7 @@ int main()
         testLostDiagnosticArtifactLeavesAWarningAndTheRunStillCompletes();
         testRefusedTurnRecordsOfASuccessfulWorkerReachThePersistedRunReport();
         testAFailedBuildWithoutARepairWaveNamesTheReasonInThePersistedReport();
+        testAPassedBuildCheckKeepsItsRealKindAndStatusInThePersistedReport();
         testManifestRunWithNonAnsiFileNamesCompletes();
         testRefusedVerificationFolderStopsAManifestRunBeforeThePlannerIsPaid();
         testManifestRunCompletesWithTheRootTheBackendValidated();

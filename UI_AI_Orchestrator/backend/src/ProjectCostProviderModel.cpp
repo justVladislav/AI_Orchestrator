@@ -22,7 +22,11 @@ ProjectCostShares computeProjectCostShares(const std::vector<ProviderProjectCost
         return std::any_of(providers.begin(), providers.end(),
             [state](const ProviderProjectCost& provider) { return provider.totals.priceState() == state; });
     };
-    if (anyRowIs(ExecutionPriceState::Partial) || anyRowIs(ExecutionPriceState::Unknown)) {
+    // A usage gap is incomplete whatever the price state says: a provider whose recorded tokens are only part of what was spent can
+    // be neither compared by cost nor by the token fallback.
+    const bool anyUsageGap = std::any_of(providers.begin(), providers.end(),
+        [](const ProviderProjectCost& provider) { return provider.totals.usageIncomplete(); });
+    if (anyUsageGap || anyRowIs(ExecutionPriceState::Partial) || anyRowIs(ExecutionPriceState::Unknown)) {
         result.basis = QStringLiteral("incomplete");
         return result;
     }
@@ -83,6 +87,11 @@ QVariant ProjectCostProviderModel::data(const QModelIndex& index, int role) cons
     case IncompletePriceCountRole: return count(totals.incompletePriceCount());
     case CostShareRole: return shares_[static_cast<std::size_t>(index.row())];
     case ShareBasisRole: return shareBasis_;
+    case IncompleteCostCountRole: return count(totals.incompleteCostCount());
+    case UsageIncompleteRole: return totals.usageIncomplete();
+    case UnrecordedUsageExecutionCountRole: return count(totals.unrecordedUsageExecutionCount());
+    case UnrecordedUsageTurnsRole: return count(totals.unrecordedUsageTurns());
+    case UsageCountersSaturatedRole: return totals.usageCountersSaturated();
     case ModelsRole: {
         QVariantList models;
         models.reserve(static_cast<qsizetype>(row.cost.models.size()));
@@ -117,7 +126,12 @@ QHash<int, QByteArray> ProjectCostProviderModel::roleNames() const
         {PricingEvidenceCountRole, "pricingEvidenceCount"},
         {IncompletePriceCountRole, "incompletePriceCount"},
         {CostShareRole, "costShare"},
-        {ShareBasisRole, "shareBasis"}
+        {ShareBasisRole, "shareBasis"},
+        {IncompleteCostCountRole, "incompleteCostCount"},
+        {UsageIncompleteRole, "usageIncomplete"},
+        {UnrecordedUsageExecutionCountRole, "unrecordedUsageExecutionCount"},
+        {UnrecordedUsageTurnsRole, "unrecordedUsageTurns"},
+        {UsageCountersSaturatedRole, "usageCountersSaturated"}
     };
 }
 

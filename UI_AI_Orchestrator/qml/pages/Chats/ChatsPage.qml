@@ -474,7 +474,7 @@ Item {
         if (page.selectedConversationId.length === 0)
             return
         page.planSource = { "kind": "message", "messageId": messageId, "pastedText": "" }
-        planDialog.reset()
+        planDialog.resetPlanState()
         planDialog.mode = "message"
         page.applyPlanPreview(backend.promptWorkshop.previewFromMessage(page.selectedConversationId, messageId))
         planDialog.open()
@@ -484,7 +484,7 @@ Item {
         if (page.selectedConversationId.length === 0 || page.selectedProjectId.length === 0)
             return
         page.planSource = { "kind": "paste", "messageId": "", "pastedText": "" }
-        planDialog.reset()
+        planDialog.resetPlanState()
         planDialog.mode = "import"
         planDialog.open()
     }

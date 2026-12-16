@@ -361,6 +361,8 @@ void ComparisonExecutionManager::executeCandidate(
             const auto costBreakdown = executionCost(*model.value(), response.value().usage);
             finish.costMicros = costBreakdown.costMicros;
             finish.costPriceKnown = costBreakdown.priceKnown;
+            // L2-1: recorded from the SAME Model copy that priced this usage, never re-read from the catalog at finish.
+            finish.priceDeclaration = provenPriceDeclaration(*model.value());
         }
     }
     finish.latencyMs = static_cast<std::uint64_t>(

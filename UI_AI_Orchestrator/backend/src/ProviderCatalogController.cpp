@@ -78,8 +78,17 @@ QVariantMap catalogModel(const CatalogEntry& entry)
 ProviderCatalogController::ProviderCatalogController(
     ai::application::ProviderCatalogService& service,
     QObject* parent)
+    : ProviderCatalogController(service, false, parent)
+{
+}
+
+ProviderCatalogController::ProviderCatalogController(
+    ai::application::ProviderCatalogService& service,
+    bool agentAdmissionAvailable,
+    QObject* parent)
     : QObject(parent)
     , service_(service)
+    , agentAdmissionAvailable_(agentAdmissionAvailable)
     , providerModel_(this)
     , modelModel_(this)
 {
@@ -127,12 +136,22 @@ bool ProviderCatalogController::updateProvider(
         return false;
     }
 
+    // The text QML shows for this row is QString::fromStdString(stored bytes). For legacy bytes that is a lossy view
+    // (non-UTF-8 bytes become replacement characters), so re-encoding it would silently rewrite the stored address on an
+    // unrelated edit. When the incoming text is EXACTLY the view of the current stored bytes, nothing this API can express
+    // has changed and the stored bytes themselves are sent; any other text is sent as typed. The address is never trimmed
+    // or normalised here (ProviderCatalogService owns validation and canonical form), and a kind change still reaches it.
+    const ai::application::Provider& stored = *existing.value();
+    const std::string baseUrlBytes = baseUrl == QString::fromStdString(stored.baseUrl)
+        ? stored.baseUrl
+        : baseUrl.toStdString();
+
     auto result = service_.updateProvider({
         providerId.toStdString(),
         name.toStdString(),
         kind.toStdString(),
-        baseUrl.toStdString(),
-        existing.value()->credentialReference
+        baseUrlBytes,
+        stored.credentialReference
     });
     if (!result.success()) {
         reportError(*result.error());
@@ -274,9 +293,7 @@ bool ProviderCatalogController::updateModelPricing(
         reportError(*result.error());
         return false;
     }
-    clearError();
-    refresh();
-    return true;
+    return finishPriceWrite();
 }
 
 bool ProviderCatalogController::saveModelPricing(
@@ -319,9 +336,7 @@ bool ProviderCatalogController::saveModelPricing(
         reportError(*result.error());
         return false;
     }
-    clearError();
-    refresh();
-    return true;
+    return finishPriceWrite();
 }
 
 bool ProviderCatalogController::saveModelPricingWithCacheDuration(
@@ -363,9 +378,7 @@ bool ProviderCatalogController::saveModelPricingWithCacheDuration(
         reportError(*result.error());
         return false;
     }
-    clearError();
-    refresh();
-    return true;
+    return finishPriceWrite();
 }
 
 bool ProviderCatalogController::updateModel(
@@ -444,23 +457,135 @@ bool ProviderCatalogController::setDefaultModel(
     return true;
 }
 
-void ProviderCatalogController::refresh()
+std::optional<ai::common::Error> ProviderCatalogController::reloadSnapshot()
 {
     const auto providersResult = service_.listProviders();
     if (!providersResult.success()) {
-        reportError(*providersResult.error());
-        return;
+        return *providersResult.error();
     }
     const auto modelsResult = service_.listModels();
     if (!modelsResult.success()) {
-        reportError(*modelsResult.error());
-        return;
+        return *modelsResult.error();
     }
 
     providerModel_.replace(providersResult.value());
-    modelModel_.replace(modelsResult.value());
+    modelModel_.replace(modelsResult.value(), providersResult.value());
+    return std::nullopt;
+}
+
+void ProviderCatalogController::refresh()
+{
+    if (const auto failure = reloadSnapshot()) {
+        // An older "admitted" must not look like a fresh reading: the admission roles say "unavailable" until the next successful read.
+        modelModel_.markAdmissionUnavailable();
+        modelModel_.markPriceStateUnavailable();
+        reportError(*failure);
+        return;
+    }
     clearError();
     emit catalogChanged();
+}
+
+namespace {
+
+// Fixed, safe texts for the codes of the A1 service command. The detail of an error (an address, an id, storage text) is never shown.
+QString agentAdmissionErrorText(const std::string& code)
+{
+    if (code == "agent_admission.conflict") {
+        return QStringLiteral("The model or server changed while saving. Review the settings and try again.");
+    }
+    if (code == "agent_admission.identity_invalid") {
+        return QStringLiteral("The server address or model identifier cannot be used for agent runs. Check the provider settings.");
+    }
+    if (code == "agent_admission.not_applicable") {
+        return QStringLiteral("Agent tool permission is not needed for this provider.");
+    }
+    if (code == "model.not_found") {
+        return QStringLiteral("Model not found");
+    }
+    if (code == "provider.not_found") {
+        return QStringLiteral("Provider not found");
+    }
+    return QStringLiteral("Could not save agent tool permission.");
+}
+
+} // namespace
+
+bool ProviderCatalogController::setModelAgentToolAdmission(const QString& modelId, bool granted)
+{
+    if (!agentAdmissionAvailable_) {
+        reportError({"agent_admission.unavailable", "Local agent runs are not enabled in this build."});
+        return false;
+    }
+
+    const auto result = service_.setModelAgentToolAdmission(modelId.toStdString(), granted);
+    if (!result.success()) {
+        const auto& error = *result.error();
+        // The code is kept for diagnostics; the text is fixed and carries nothing of the error.
+        reportError({error.code, agentAdmissionErrorText(error.code).toStdString()});
+        return false;
+    }
+
+    clearError();
+    if (reloadSnapshot().has_value()) {
+        // The write happened. The old read model would show the old state as fresh: mark it, and say what is true.
+        modelModel_.markAdmissionUnavailable();
+        reportError({"agent_admission.reload_failed",
+            "Permission was saved, but the catalog could not be reloaded. Refresh before changing it again."});
+        return false;
+    }
+    emit catalogChanged();
+    return true;
+}
+
+namespace {
+
+// Fixed, safe texts for the codes of the price declaration command. The detail of an error (an id, storage text, a path) is never shown.
+QString priceDeclarationErrorText(const std::string& code)
+{
+    if (code == "model.not_found") {
+        return QStringLiteral("Model not found");
+    }
+    if (code == ai::application::kModelPriceConflictCode) {
+        return QStringLiteral("Free needs all ten rates to be 0. Save zero rates first, or keep using rates.");
+    }
+    if (code.rfind("persistence.", 0) == 0) {
+        return QStringLiteral("The catalog storage is not available. Try again later.");
+    }
+    return QStringLiteral("Could not save the price declaration.");
+}
+
+} // namespace
+
+bool ProviderCatalogController::setModelPriceDeclaration(const QString& modelId, bool declaredFree)
+{
+    if (modelId.isEmpty()) {
+        reportError({"model.not_found", "Model not found"});
+        return false;
+    }
+    const auto result = service_.setModelPriceDeclaration(modelId.toStdString(),
+        declaredFree ? ai::application::ModelPriceDeclaration::ExplicitFree : ai::application::ModelPriceDeclaration::Unspecified);
+    if (!result.success()) {
+        const auto& error = *result.error();
+        // The code is kept for diagnostics; the text is fixed and carries nothing of the error.
+        reportError({error.code, priceDeclarationErrorText(error.code).toStdString()});
+        return false;
+    }
+    return finishPriceWrite();
+}
+
+bool ProviderCatalogController::finishPriceWrite()
+{
+    clearError();
+    if (reloadSnapshot().has_value()) {
+        // The write happened. The old read model would show the old state as fresh: mark it, and say what is true.
+        modelModel_.markAdmissionUnavailable();
+        modelModel_.markPriceStateUnavailable();
+        reportError({"catalog.reload_failed", "Saved, but the state was not re-read; reload before continuing."});
+        return false;
+    }
+    emit catalogChanged();
+    return true;
 }
 
 void ProviderCatalogController::reportError(const ai::common::Error& error)

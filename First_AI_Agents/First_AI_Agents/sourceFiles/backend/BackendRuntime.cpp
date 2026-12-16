@@ -64,10 +64,21 @@
 #if defined(AI_ORCHESTRATOR_HAVE_MACOS_CREDENTIALS)
 #include "ai/infrastructure/MacOSCredentialStore.hpp"
 #endif
+#include "ai/backend/UnavailableModelDiscovery.hpp"
+// The HTTP PORT only (standard C++, no libcurl): the member type of the discovery client exists in every build; the concrete
+// client (HttpClient) is included and created only below, under the real-providers guard.
+#include "ai/http/IHttpClient.hpp"
+// P2-1: the request queue of one runtime (standard C++ only) and its owner-controlled limits (the application service and the SQLite store).
+#include "ai/application/providers/LocalRequestLimitService.hpp"
+#include "ai/http/RequestSlotRegistry.hpp"
+#include "ai/infrastructure/sqlite/providers/SqliteLocalRequestLimitRepository.hpp"
 #if defined(AI_ORCHESTRATOR_HAVE_REAL_PROVIDERS)
+#include "ai/backend/RealModelDiscovery.hpp"
 #include "ai/backend/RealProviderClientFactory.hpp"
+#include "ai/http/HttpClient.hpp"
 #endif
 #if defined(AI_ORCHESTRATOR_HAVE_REAL_AGENT_SESSIONS)
+#include "ai/providers/ModelAdmittingAgentSessionFactory.hpp"
 #include "ai/providers/RealProviderAgentSessionFactory.hpp"
 #endif
 
@@ -613,6 +624,31 @@ private:
     std::string reason_;
 };
 
+// P2-1: without a database the owner's request limits cannot be read, so the live queue stays fail-closed (never "no limit").
+class UnavailableLocalRequestLimitRepository final : public application::ILocalRequestLimitRepository {
+public:
+    explicit UnavailableLocalRequestLimitRepository(std::string reason)
+        : reason_(std::move(reason))
+    {
+    }
+
+    [[nodiscard]] common::Result<std::vector<application::LocalRequestLimitRecord>> listAll() const override
+    {
+        return common::Result<std::vector<application::LocalRequestLimitRecord>>::failure({"storage.unavailable", reason_});
+    }
+    common::Result<void> upsert(const application::LocalRequestLimitRecord&) override
+    {
+        return common::Result<void>::failure({"storage.unavailable", reason_});
+    }
+    common::Result<bool> remove(const std::string&) override
+    {
+        return common::Result<bool>::failure({"storage.unavailable", reason_});
+    }
+
+private:
+    std::string reason_;
+};
+
 // The same guarantee for the per-project verification readiness: without a database every check ends with a typed error and no
 // Run proceeds on an unproven setup by accident.
 class UnavailableProjectReadinessRepository final : public application::IProjectReadinessRepository {
@@ -779,6 +815,19 @@ public:
         return common::Result<void>::failure({"storage.unavailable", reason_});
     }
     common::Result<void> remove(const application::ModelId&) override
+    {
+        return common::Result<void>::failure({"storage.unavailable", reason_});
+    }
+    common::Result<void> setPriceDeclaration(
+        const application::ModelId&, application::ModelPriceDeclaration) override
+    {
+        return common::Result<void>::failure({"storage.unavailable", reason_});
+    }
+    common::Result<void> grantAgentToolAdmission(const application::AgentToolAdmissionGrant&) override
+    {
+        return common::Result<void>::failure({"storage.unavailable", reason_});
+    }
+    common::Result<void> revokeAgentToolAdmission(const application::ModelId&) override
     {
         return common::Result<void>::failure({"storage.unavailable", reason_});
     }
@@ -1185,21 +1234,47 @@ static application::ToolRegistry createDefaultRegistry()
     return application::ToolRegistry{};
 }
 
+// L4-h A2: the ONE value that switches the per-model agent-tool admission requirement on, for the router, the two route-resolving
+// services and the session factory: the agent tools are enabled, the real agent adapters are compiled in, and the composition root chose
+// the application-validated local sessions. Anything else (the default included) keeps the old behaviour exactly.
+static bool agentToolAdmissionRequired(const BackendRuntimeConfig& config)
+{
+#if defined(AI_ORCHESTRATOR_HAVE_REAL_AGENT_SESSIONS)
+    return config.enableAgentToolExecution && config.enableLocalApplicationValidatedAgentSessions;
+#else
+    static_cast<void>(config);
+    return false;
+#endif
+}
+
 static std::unique_ptr<providers::IProviderAgentSessionFactory> createAgentSessionFactory(
     const BackendRuntimeConfig& config,
     application::ICredentialStore& credentialStore,
-    application::IProviderRepository& providerRepository)
+    application::IProviderRepository& providerRepository,
+    const application::ProviderCatalogService& catalog,
+    const std::shared_ptr<http::RequestSlotRegistry>& requestSlots)
 {
     if (!config.enableAgentToolExecution)
         return std::make_unique<UnavailableProviderAgentSessionFactory>(
             "agent tool execution is disabled (enableAgentToolExecution == false)");
 
 #if defined(AI_ORCHESTRATOR_HAVE_REAL_AGENT_SESSIONS)
+    // L4-e: the explicit application-validation policy only when the composition root asked for it; otherwise the pre-existing factory.
+    if (config.enableLocalApplicationValidatedAgentSessions) {
+        // L4-h A2: the real factory is wrapped, so a session for a local / openai_compatible model is created only for an admitted model and
+        // is bound to it. The wrapper refers to the catalog service (declared before it, destroyed after it) and owns the real factory.
+        return std::make_unique<providers::ModelAdmittingAgentSessionFactory>(
+            std::make_unique<providers::RealProviderAgentSessionFactory>(
+                credentialStore, providerRepository, providers::CompatibleToolSchemaPolicy::ValidateInApplication, requestSlots),
+            catalog);
+    }
     return std::make_unique<providers::RealProviderAgentSessionFactory>(
-        credentialStore, providerRepository);
+        credentialStore, providerRepository, requestSlots);
 #else
     static_cast<void>(credentialStore);
     static_cast<void>(providerRepository);
+    static_cast<void>(catalog);
+    static_cast<void>(requestSlots);
     return std::make_unique<UnavailableProviderAgentSessionFactory>(
         "no provider agent session adapter is compiled into this build");
 #endif
@@ -1220,14 +1295,44 @@ std::unique_ptr<application::ICredentialStore> createCredentialStore()
 
 std::unique_ptr<application::IProviderClientFactory> createProviderClientFactory(
     application::ICredentialStore& credentialStore,
-    application::IProviderRepository& providerRepository)
+    application::IProviderRepository& providerRepository,
+    const std::shared_ptr<http::RequestSlotRegistry>& requestSlots)
 {
 #if defined(AI_ORCHESTRATOR_HAVE_REAL_PROVIDERS)
-    return std::make_unique<RealProviderClientFactory>(credentialStore, providerRepository);
+    return std::make_unique<RealProviderClientFactory>(credentialStore, providerRepository, requestSlots);
 #else
     static_cast<void>(credentialStore);
     static_cast<void>(providerRepository);
+    static_cast<void>(requestSlots);
     return std::make_unique<UnavailableProviderClientFactory>();
+#endif
+}
+
+// L1-4c: the HTTP client of the discovery adapter, owned by one runtime (never shared and never global). Only a build with real
+// providers has one; otherwise null and unused.
+std::unique_ptr<http::IHttpClient> createDiscoveryHttpClient()
+{
+#if defined(AI_ORCHESTRATOR_HAVE_REAL_PROVIDERS)
+    return std::make_unique<http::HttpClient>();
+#else
+    return nullptr;
+#endif
+}
+
+// L1-4c: the model discovery port of one runtime: the real adapter over THIS runtime's catalog (with its one gate), credential
+// store and HTTP client, or - without real providers - the fixed-error adapter. Never null, never a mock or fallback.
+std::unique_ptr<application::IModelDiscovery> createModelDiscovery(
+    const application::ProviderCatalogService& catalog,
+    const application::ICredentialStore& credentials,
+    http::IHttpClient* httpClient)
+{
+#if defined(AI_ORCHESTRATOR_HAVE_REAL_PROVIDERS)
+    return std::make_unique<RealModelDiscovery>(catalog, credentials, *httpClient);
+#else
+    static_cast<void>(catalog);
+    static_cast<void>(credentials);
+    static_cast<void>(httpClient);
+    return std::make_unique<UnavailableModelDiscovery>();
 #endif
 }
 
@@ -1489,6 +1594,14 @@ struct BackendRuntime::Impl {
         return std::make_unique<infrastructure::SqliteVerificationScratchSettingRepository>(storage.database);
     }
 
+    static std::unique_ptr<application::ILocalRequestLimitRepository> openLocalRequestLimitRepository(const StorageBundle& storage)
+    {
+        if (storage.database == nullptr) {
+            return std::make_unique<UnavailableLocalRequestLimitRepository>(storage.error->message);
+        }
+        return std::make_unique<infrastructure::SqliteLocalRequestLimitRepository>(storage.database);
+    }
+
     static std::unique_ptr<application::IProjectReadinessRepository> openProjectReadinessRepository(
         const StorageBundle& storage)
     {
@@ -1555,7 +1668,8 @@ struct BackendRuntime::Impl {
         // pathClaimRegistry has zero dependencies (a plain mutex + map), so
         // it is declared and constructed first, before anything that might
         // reference it - currently only changeProposalService.
-        : pathClaimRegistry()
+        : agentAdmissionAvailable(agentToolAdmissionRequired(config))
+        , pathClaimRegistry()
         , ownership(takeOwnership(config))
         , storage(openStorage(config.databasePath, ownership))
         , executionManifestService(
@@ -1735,11 +1849,26 @@ struct BackendRuntime::Impl {
         // between artifactService and workflowRunner only has to satisfy one
         // rule: declared after storage (so its repositories already exist)
         // and destroyed before storage (see the member list below).
+        // P2-1: ONE request queue for this runtime, handed to BOTH real factories below. It is born not ready and becomes ready only when
+        // the stored limits were read and published (constructor body); the service is its only writer.
+        , requestSlots(std::make_shared<http::RequestSlotRegistry>())
+        , localRequestLimitRepository(openLocalRequestLimitRepository(storage))
+        , localRequestLimitService(
+              *localRequestLimitRepository,
+              [slots = requestSlots](const application::LocalRequestLimitService::Limits& limits) {
+                  auto prepared = limits;   // may throw: nothing is published then
+                  slots->publishPolicy(std::move(prepared));
+              },
+              [slots = requestSlots] { slots->markPolicyUnavailable(); })
         , credentialStore(createCredentialStore())
-        , providerClientFactory(createProviderClientFactory(*credentialStore, *storage.providerRepository))
+        , providerClientFactory(createProviderClientFactory(*credentialStore, *storage.providerRepository, requestSlots))
         , workspaceContextService(*storage.workspaceStateRepository, *storage.projectRepository)
         , providerCatalogService(*storage.providerRepository, *storage.modelRepository)
         , credentialManagementService(*credentialStore, providerCatalogService)
+        // L1-4c: the discovery adapter refers to the catalog (and its one gate), the credential store and its own HTTP client,
+        // all constructed above / just before it.
+        , discoveryHttpClient(createDiscoveryHttpClient())
+        , modelDiscovery(createModelDiscovery(providerCatalogService, *credentialStore, discoveryHttpClient.get()))
         , executionProfileService(
               *storage.executionProfileRepository, *storage.providerRepository, *storage.modelRepository)
         , runDraftService(*storage.runDraftRepository)
@@ -1784,7 +1913,8 @@ struct BackendRuntime::Impl {
               comparisonService, modelExecutionService, providerCatalogService,
               *storage.projectRepository, *providerClientFactory,
               config.maxComparisonConcurrency)
-        , workflowRouter(*storage.executionProfileRepository, *storage.providerRepository, *storage.modelRepository)
+        , workflowRouter(*storage.executionProfileRepository, *storage.providerRepository, *storage.modelRepository,
+              agentToolAdmissionRequired(config))
         // filesystemExecutor/agentToolExecutionService/agentSessionFactory are
         // declared (and therefore constructed) here, before
         // productionWorkflowRunner, specifically so their addresses can be
@@ -1800,7 +1930,7 @@ struct BackendRuntime::Impl {
               *storage.agentToolAuditRepository,
               config.enableAgentToolExecution && storage.database != nullptr)
         , agentSessionFactory(createAgentSessionFactory(config,
-              *credentialStore, *storage.providerRepository))
+              *credentialStore, *storage.providerRepository, providerCatalogService, requestSlots))
         // MockWorkflowRunner/ExecutionProfileWorkflowRunner only hold raw
         // pointers/references (never own what they point at), so they may
         // sit before artifactService/providerClientFactory in declaration
@@ -1882,6 +2012,10 @@ struct BackendRuntime::Impl {
         manifestVerificationContinuationPreparationService.setVerificationScratchProvider(&verificationScratchService);
         manifestVerificationContinuationRepairService.setVerificationScratchProvider(&verificationScratchService);
         manifestVerificationManualHandoffService.setVerificationScratchProvider(&verificationScratchService);
+        // L4-h A2: the same requirement for the two services that resolve a Run's routing themselves (a Retry and a queued Run never pass
+        // plan resolution). Set once here, before startup recovery or any caller can reach a service.
+        manifestWorkflowRunner.setRequireAgentToolAdmission(agentToolAdmissionRequired(config));
+        manifestVerificationContinuationRepairService.setRequireAgentToolAdmission(agentToolAdmissionRequired(config));
 
         // A lost diagnostic artifact is recorded durably by ArtifactService first; only then is the UI told. runManager
         // is declared after artifactService and joins its worker before artifactService goes away, so the capture
@@ -1897,6 +2031,11 @@ struct BackendRuntime::Impl {
                     : warning.message;
                 runManager.announceWarning(event);
             });
+
+        // P2-1: read and validate the owner's stored limits and publish them to the queue. Until this succeeds - and whenever it fails
+        // (no storage, an unreadable or invalid row) - the queue refuses to START any local request (fail-closed, "nothing sent"); it is
+        // never an unrestricted queue. The reason stays in localRequestLimitService.lastError(); an explicit reload() repairs it.
+        static_cast<void>(localRequestLimitService.reload());
 
         // The whole startup recovery sequence (Runs, model executions, comparison sessions,
         // agent audit, then the Work Ledger / continuation / manual-handoff reconciliation and
@@ -1983,6 +2122,9 @@ struct BackendRuntime::Impl {
     // destroyed before storage/artifacts) for the same "never outlive what
     // you reference" rule, even though most of them are never reached from a
     // background thread.
+    // L4-h C1: the A2 admission-requirement value of THIS composition, copied by value before anything else is built (no reference to the
+    // constructor's config, no second formula). Read through BackendRuntime::agentAdmissionAvailable().
+    const bool agentAdmissionAvailable;
     // Zero dependencies; must be declared before changeProposalService,
     // which stores a pointer to it.
     application::RunPathClaimRegistry pathClaimRegistry;
@@ -2085,11 +2227,21 @@ struct BackendRuntime::Impl {
     // References storage's audit repos and changeProposalService, all
     // already constructed above; holds no state of its own.
     application::AgentToolReadModelService agentToolReadModelService;
+    // P2-1: the request queue of this runtime (shared with both real factories and their transports, so it outlives every request that
+    // still holds a slot), the store of the owner's limits and the one service that writes them; declared before the factories.
+    std::shared_ptr<http::RequestSlotRegistry> requestSlots;
+    std::unique_ptr<application::ILocalRequestLimitRepository> localRequestLimitRepository;
+    application::LocalRequestLimitService localRequestLimitService;
     std::unique_ptr<application::ICredentialStore> credentialStore;
     std::unique_ptr<application::IProviderClientFactory> providerClientFactory;
     application::WorkspaceContextService workspaceContextService;
     application::ProviderCatalogService providerCatalogService;
     application::CredentialManagementService credentialManagementService;
+    // L1-4c: declared after the catalog and the credential store it refers to (so it is destroyed before them, and before storage)
+    // and in the order client, adapter (so the adapter is destroyed before the client it uses). Never reached from a runtime
+    // thread; a caller's discover() is synchronous and the caller keeps the runtime alive for it.
+    std::unique_ptr<http::IHttpClient> discoveryHttpClient;
+    std::unique_ptr<application::IModelDiscovery> modelDiscovery;
     application::ExecutionProfileService executionProfileService;
     application::RunDraftService runDraftService;
     application::RunRepositorySourceLookup runSourceLookup;
@@ -2122,10 +2274,11 @@ struct BackendRuntime::Impl {
     // filesystemExecutor; it is declared (and therefore destroyed) before
     // both of them so the refs remain valid for its entire lifetime.
     application::AgentToolExecutionService agentToolExecutionService;
-    // agentSessionFactory holds no refs into other Impl members; its
-    // unique_ptr is destroyed in reverse declaration order (before
-    // filesystemExecutor and agentToolExecutionService, which is fine since
-    // it has no dependency on either).
+    // agentSessionFactory refers to storage's provider repository and the credential store (the real factory) and - with the L4-h A2
+    // admission wrapper - to providerCatalogService, all declared ABOVE it and therefore destroyed after it; it has no dependency on
+    // filesystemExecutor or agentToolExecutionService. Everything that holds a pointer to it (productionWorkflowRunner,
+    // manifestWorkflowRunner, manifestVerificationContinuationRepairService, runManager's runners) is declared BELOW it, so it outlives
+    // them. The sessions it returns hold neither the factory nor the catalog.
     std::unique_ptr<providers::IProviderAgentSessionFactory> agentSessionFactory;
     application::MockWorkflowRunner workflowRunner;
     // Holds pointers to agentSessionFactory/agentToolExecutionService/
@@ -2373,6 +2526,26 @@ application::ProviderCatalogService& BackendRuntime::providerCatalogService() no
     return impl_->providerCatalogService;
 }
 
+application::LocalRequestLimitService& BackendRuntime::localRequestLimitService() noexcept
+{
+    return impl_->localRequestLimitService;
+}
+
+http::RequestSlotSnapshot BackendRuntime::localRequestSlotSnapshot(const std::string& resourceKey) const
+{
+    return impl_->requestSlots->snapshot(resourceKey);
+}
+
+const application::ProviderConfigGate& BackendRuntime::providerConfigGate() const noexcept
+{
+    return impl_->providerCatalogService.configGate();
+}
+
+application::IModelDiscovery& BackendRuntime::modelDiscovery() noexcept
+{
+    return *impl_->modelDiscovery;
+}
+
 application::ExecutionProfileService& BackendRuntime::executionProfileService() noexcept
 {
     return impl_->executionProfileService;
@@ -2598,6 +2771,11 @@ application::AgentToolExecutionService& BackendRuntime::agentToolExecutionServic
 bool BackendRuntime::agentToolExecutionAvailable() const noexcept
 {
     return impl_->agentToolExecutionService.storageAvailable();
+}
+
+bool BackendRuntime::agentAdmissionAvailable() const noexcept
+{
+    return impl_->agentAdmissionAvailable;
 }
 
 providers::IProviderAgentSessionFactory& BackendRuntime::agentSessionFactory() noexcept

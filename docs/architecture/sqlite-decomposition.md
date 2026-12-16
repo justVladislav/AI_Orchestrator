@@ -1,6 +1,6 @@
 # SQLite decomposition: review and implementation design
 
-## Reading this document in 1.0.2
+## Reading this document in 1.1.0
 
 The schema-70 migration invariants and phase-by-phase test results below are
 historical acceptance criteria for the 1.0.1 structural extraction, not the
@@ -8,7 +8,11 @@ current database version. The extraction and public-header split are complete.
 Version 1.0.2 uses schema 75 and adds compaction write certainty, connection
 health, and intent storage as separate feature changes. Current ownership is
 documented in the [SQLite implementation guide](../../First_AI_Agents/First_AI_Agents/sourceFiles/infrastructure/sqlite/README.md).
-The [1.0.2 release guide](../releases/1.0.2.md) describes migration and testing.
+Version 1.1.0 uses schema **79**; steps 76–79 add model admission, unrecorded-usage
+counts, price declarations and local request limits in focused migration modules.
+The [1.1.0 release guide](../releases/1.1.0.md) describes current upgrade requirements
+and pending release validation; the [1.0.2 guide](../releases/1.0.2.md) preserves
+the historical schema-75 release record.
 Do not restart the historical phase-2 task or change applied migrations merely
 to make the older examples match the latest schema.
 

@@ -1,5 +1,6 @@
 #include "ai/application/execution/WorkflowRouter.hpp"
 
+#include "ai/application/catalog/AgentToolAdmission.hpp"
 #include "ai/application/execution/ExecutionAssignmentValidation.hpp"
 
 #include <algorithm>
@@ -14,15 +15,57 @@ common::Error error(std::string code, std::string message)
     return {std::move(code), std::move(message)};
 }
 
+// L4-h A2: the agent-tool admission of the members of a plan that run an agent session. `manifest` says the plan executes through the
+// Manifest workflow (single member = the agent; roster = lead Architect + workspaceAccess members); otherwise (the legacy profile runner) only
+// workspaceAccess members run an agent session. Provider and model are read now; a read error or a missing record is not swallowed.
+common::Result<void> requireAdmissionForAgents(
+    const std::vector<StageModelAssignment>& assignments,
+    bool manifest,
+    const IProviderRepository& providers,
+    const IModelRepository& models)
+{
+    for (const auto& assignment : assignments) {
+        const bool runsAgent = manifest
+            ? (assignments.size() == 1 || assignment.leadArchitect || assignment.workspaceAccess)
+            : assignment.workspaceAccess;
+        if (!runsAgent) continue;
+        const auto provider = providers.findById(assignment.providerId);
+        if (!provider.success()) return common::Result<void>::failure(*provider.error());
+        if (!provider.value().has_value()) {
+            return common::Result<void>::failure(error("provider.not_found", "Provider not found"));
+        }
+        const auto model = models.findById(assignment.modelId);
+        if (!model.success()) return common::Result<void>::failure(*model.error());
+        if (!model.value().has_value()) {
+            return common::Result<void>::failure(error("model.not_found", "Model not found"));
+        }
+        const auto decision = evaluateAgentToolAdmission(*provider.value(), *model.value());
+        if (!decision.allowed) {
+            return common::Result<void>::failure(error(decision.code, decision.message));
+        }
+    }
+    return common::Result<void>::ok();
+}
+
 } // namespace
 
 WorkflowRouter::WorkflowRouter(
     IExecutionProfileRepository& profiles,
     IProviderRepository& providers,
     IModelRepository& models)
+    : WorkflowRouter(profiles, providers, models, false)
+{
+}
+
+WorkflowRouter::WorkflowRouter(
+    IExecutionProfileRepository& profiles,
+    IProviderRepository& providers,
+    IModelRepository& models,
+    bool requireAgentToolAdmission)
     : profiles_(profiles)
     , providers_(providers)
     , models_(models)
+    , requireAgentToolAdmission_(requireAgentToolAdmission)
 {
 }
 
@@ -84,6 +127,12 @@ common::Result<ResolvedExecutionPlan> WorkflowRouter::resolvePlan(const StartRun
             return common::Result<ResolvedExecutionPlan>::failure(*rosterBudget.error());
         }
         plan.providerBudget = rosterBudget.value();
+        if (requireAgentToolAdmission_) {
+            const auto admitted = requireAdmissionForAgents(plan.assignments, manifestRoster, providers_, models_);
+            if (!admitted.success()) {
+                return common::Result<ResolvedExecutionPlan>::failure(*admitted.error());
+            }
+        }
         std::sort(plan.assignments.begin(), plan.assignments.end(),
             [](const auto& left, const auto& right) { return left.position < right.position; });
         return common::Result<ResolvedExecutionPlan>::ok(std::move(plan));
@@ -134,6 +183,13 @@ common::Result<ResolvedExecutionPlan> WorkflowRouter::resolvePlan(const StartRun
         plan.assignments = profile.value()->assignments;
         plan.maxParallelism = request.maxParallelism;
         plan.providerBudget = budget.value();
+        if (requireAgentToolAdmission_) {
+            const auto admitted = requireAdmissionForAgents(
+                plan.assignments, plan.workflowId == kExecutionManifestWorkflowId, providers_, models_);
+            if (!admitted.success()) {
+                return common::Result<ResolvedExecutionPlan>::failure(*admitted.error());
+            }
+        }
         return common::Result<ResolvedExecutionPlan>::ok(std::move(plan));
     }
 
@@ -185,6 +241,13 @@ common::Result<ResolvedExecutionPlan> WorkflowRouter::resolvePlan(const StartRun
     plan.assignments = defaultIt->assignments;
     plan.maxParallelism = request.maxParallelism;
     plan.providerBudget = budget.value();
+    if (requireAgentToolAdmission_) {
+        const auto admitted = requireAdmissionForAgents(
+            plan.assignments, plan.workflowId == kExecutionManifestWorkflowId, providers_, models_);
+        if (!admitted.success()) {
+            return common::Result<ResolvedExecutionPlan>::failure(*admitted.error());
+        }
+    }
     return common::Result<ResolvedExecutionPlan>::ok(std::move(plan));
 }
 
