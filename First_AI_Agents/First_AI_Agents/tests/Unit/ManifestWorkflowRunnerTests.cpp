@@ -5688,7 +5688,7 @@ void testTaskAboveTheBackendCeilingIsRefusedAtThePlannerBoundary()
 
 // The Planner's capacity feedback is repairable in the end-to-end flow: the repaired Manifest is
 // the one that is frozen and executed, and the post-freeze admission has nothing to refuse.
-void testPlannerCapacityRepairLetsTheRunProceedWithTheRepairedManifest()
+void testPlannerCapacityRepairLetsTheRunProceedWithTheRepairedManifest(bool partialFirst)
 {
     Harness harness;
     giveWorkspaceAnExistingCmakePreset(harness);
@@ -5712,6 +5712,15 @@ void testPlannerCapacityRepairLetsTheRunProceedWithTheRepairedManifest()
         toolCallResponse("submit", kSubmitExecutionManifestDraftToolName,
             readGatedManifestSubmission(2, reads))));          // floors 6 + 6: too many
     harness.sessionFactory.preparedSessions.push(std::move(primary));
+    if (partialFirst) {
+        // After the second submission, 20 reserved turns miss the remaining
+        // 18 by two. This is progress from the initial shortfall of five.
+        auto partial = std::make_unique<ScriptedProviderAgentSession>();
+        partial->responses.push(common::Result<ProviderAgentTurnResponse>::ok(
+            toolCallResponse("partial", kSubmitExecutionManifestDraftToolName,
+                readGatedManifestSubmissionByCounts({4, 4}, reads))));
+        harness.sessionFactory.preparedSessions.push(std::move(partial));
+    }
     auto repair = std::make_unique<ScriptedProviderAgentSession>();
     repair->responses.push(common::Result<ProviderAgentTurnResponse>::ok(
         toolCallResponse("submit", kSubmitExecutionManifestDraftToolName,
@@ -5756,6 +5765,14 @@ void testPlannerCapacityRepairLetsTheRunProceedWithTheRepairedManifest()
                     return artifact.name == "manifest-execution-capacity.md";
                 }),
         "No post-freeze capacity refusal may exist for a Manifest the Planner accepted");
+    const auto report = std::find_if(artifacts.value().begin(), artifacts.value().end(),
+        [](const auto& artifact) { return artifact.name == "manifest-planning-diagnostics.md"; });
+    require(report != artifacts.value().end(), "Missing Planner repair report");
+    const auto text = harness.artifactService.getArtifactContent(report->id);
+    require(text.success() && text.value().find(partialFirst ? "Repair attempts: 2" : "Repair attempts: 1")
+                != std::string::npos
+            && (!partialFirst || text.value().find("the one bounded repair") == std::string::npos),
+        "The stored report must reflect the actual number of repairs");
 }
 
 // The incident of Retry 0999746b, replayed provider-free: the Planner declares 12 required reads
@@ -6067,15 +6084,16 @@ void testPlanningFingerprintOfSingleAssignmentRunIsStable()
     const auto fingerprint = manifestPlanningInputFingerprint(
         context, assignment, provider, model, baseline, std::nullopt,
         executionCapacityPolicyIdentity());
-    // Golden value. It intentionally changed four times: with manifest_turn_limit_auto_v1, with
+    // Golden value. It intentionally changed with manifest_turn_limit_auto_v1, with
     // worker_capacity_reservation_v2 (the worker session length now follows the task's floor
     // and the Planner judges capacity before freeze), with worker_capacity_reservation_v3
     // (every task also holds a protected retry reservation, counted by the raise and by the
     // Planner check) and with worker_capacity_reservation_v4 (a propose task's floor also counts
-    // the existing files it writes). Capacity decides whether an otherwise identical Run is
-    // admitted, so a Retry of a Run refused under the older semantics is a different input, not
-    // a replay.
-    const std::string golden = "636b6e1df2e6facbdaef80be1f44ed21111562102f9ee93a8892669dd980d0d8";
+    // the existing files it writes), and now planner_turn_budget_partition_v4
+    // (the spare recovery slot may finish a progressing validation repair).
+    // The policy decides whether an otherwise identical Run is admitted.
+    // Retrying a Run refused under the older semantics is a different input.
+    const std::string golden = "b3a713843cc7ce39b8151b78f092584076742c26d7273a1267957d4276545238";
     if (fingerprint != golden) {
         throw std::runtime_error(
             "A single-assignment Run's planning fingerprint must stay byte-identical; actual "
@@ -6794,7 +6812,8 @@ int main()
         testManyTasksBeyondAPinnedRunLimitAreRefusedAtThePlannerBoundary();
         testSummedFloorsBeyondAPinnedRunLimitAreRefusedAtThePlannerBoundary();
         testTaskAboveTheBackendCeilingIsRefusedAtThePlannerBoundary();
-        testPlannerCapacityRepairLetsTheRunProceedWithTheRepairedManifest();
+        testPlannerCapacityRepairLetsTheRunProceedWithTheRepairedManifest(false);
+        testPlannerCapacityRepairLetsTheRunProceedWithTheRepairedManifest(true);
         testTaskWithTwelveReadsRunsInAWiderWorkerSession();
         testAutomaticTurnLimitIsRaisedToTheFrozenManifestRequirement();
         testPlanningFingerprintDistinguishesWorkerReservationPolicy();

@@ -234,8 +234,8 @@ struct ExecutionManifestPlannerOutcome {
     std::optional<PlannerVerificationActionRequired> verificationActionRequired;
     models::TokenUsage usage;
     // Number of additional fresh sessions actually requested. Bounded to at
-    // most two: one terminalization recovery for missing terminal submission
-    // and one validation repair for a rejected typed submission.
+    // most two: terminalization recovery + validation, or two validation
+    // attempts when the first made measurable progress under a shared guard.
     std::size_t repairAttempts {0};
     std::size_t totalTurns {0};
     std::size_t totalToolCalls {0};

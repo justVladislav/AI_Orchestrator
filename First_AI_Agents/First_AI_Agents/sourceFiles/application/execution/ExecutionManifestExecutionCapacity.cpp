@@ -377,9 +377,8 @@ std::optional<ManifestTurnShortfall> assessPlannerCapacity(
             message << ". ";
         }
         message << "Reduce the number of required reads (keep only files a task must read before "
-                << "proposing; optional context belongs in referencePaths), split a task that "
-                << "writes many existing files into smaller tasks, or drop work that is not "
-                << "essential.";
+                << "proposing; optional context belongs in referencePaths). Preserve all work "
+                << "and verification requirements.";
         findings->push_back({"planner.capacity_run_wide", message.str(), std::nullopt});
     }
     if (totalReserved <= remaining) return std::nullopt;
@@ -401,10 +400,12 @@ std::vector<ExecutionManifestFinding> manifestCapacityFindings(
     const ExecutionManifest& manifest,
     const ProviderExecutionBudgetPolicy& policy,
     const ProviderExecutionBudgetUsage& usage,
-    ManifestRetryReservation retry)
+    ManifestRetryReservation retry,
+    std::optional<ManifestTurnShortfall>* shortfall)
 {
     std::vector<ExecutionManifestFinding> findings;
-    assessPlannerCapacity(manifest, policy, usage, retry, &findings);
+    const auto estimate = assessPlannerCapacity(manifest, policy, usage, retry, &findings);
+    if (shortfall) *shortfall = estimate;
     return findings;
 }
 

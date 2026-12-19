@@ -720,7 +720,7 @@ std::string renderPlannerDiagnostics(const ExecutionManifestPlannerOutcome& outc
         if (!outcome.primaryRejectionCode.empty()) {
             out << "\n## Repair outcome\n\n"
                 << "The accepted Manifest carries no remaining rejection; the primary "
-                   "findings above were resolved by the one bounded repair and are kept "
+                   "findings above were resolved during bounded recovery and are kept "
                    "only as an audit trail.\n";
         }
     } else {

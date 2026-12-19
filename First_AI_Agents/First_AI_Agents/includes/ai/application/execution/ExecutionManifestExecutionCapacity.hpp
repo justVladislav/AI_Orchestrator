@@ -266,6 +266,8 @@ admitManifestWorkerReservations(
 struct ManifestTurnShortfall {
     std::uint64_t requiredTurns;
     std::uint64_t remainingTurns;
+
+    [[nodiscard]] std::uint64_t deficit() const { return requiredTurns - remainingTurns; }
 };
 
 [[nodiscard]] std::optional<ManifestTurnShortfall> estimateManifestTurnShortfall(
@@ -290,7 +292,8 @@ struct ManifestTurnShortfall {
     const ExecutionManifest& manifest,
     const ProviderExecutionBudgetPolicy& policy,
     const ProviderExecutionBudgetUsage& usage,
-    ManifestRetryReservation retry = ManifestRetryReservation::OneProtectedRetry);
+    ManifestRetryReservation retry = ManifestRetryReservation::OneProtectedRetry,
+    std::optional<ManifestTurnShortfall>* shortfall = nullptr);
 
 // What an automatic Run-wide turn-limit extension did.
 struct ManifestTurnLimitExtension {

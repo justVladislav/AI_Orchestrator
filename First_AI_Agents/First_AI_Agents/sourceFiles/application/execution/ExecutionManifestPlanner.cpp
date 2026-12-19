@@ -793,14 +793,16 @@ bool equalCoordinationTask(
         && left.role == right.role && left.dependencies == right.dependencies;
 }
 
-bool equalWorkTask(const ManifestDraftWorkTask& left, const ManifestDraftWorkTask& right)
+bool equalWorkTask(const ManifestDraftWorkTask& left, const ManifestDraftWorkTask& right,
+    bool allowReadReclassification = false)
 {
     return left.id == right.id && left.objective == right.objective
         && left.role == right.role && left.dependencies == right.dependencies
         && equalPathList(left.writePaths, right.writePaths)
-        && equalPathList(left.baselineRequiredReadPaths, right.baselineRequiredReadPaths)
+        && (allowReadReclassification
+            || (equalPathList(left.baselineRequiredReadPaths, right.baselineRequiredReadPaths)
+                && equalPathList(left.referencePaths, right.referencePaths)))
         && equalPathList(left.proposedDependencyReadPaths, right.proposedDependencyReadPaths)
-        && equalPathList(left.referencePaths, right.referencePaths)
         && equalAnnotatedPaths(left.excludedPaths, right.excludedPaths)
         && equalAnnotatedPaths(left.deferredPaths, right.deferredPaths)
         && left.acceptanceCriteria == right.acceptanceCriteria
@@ -831,7 +833,8 @@ std::string describeOptionalNumber(const std::optional<std::uint64_t>& value)
 // schemaVersion string and the bootstrap declaration are provider-authored, so they are
 // reported by name or presence only, never by content.
 std::optional<std::string> firstTopLevelControlChange(
-    const ExecutionManifestDraft& primary, const ExecutionManifestDraft& repair)
+    const ExecutionManifestDraft& primary, const ExecutionManifestDraft& repair,
+    bool allowRegrouping = false)
 {
     const auto changed = [](std::string_view field, const std::string& before,
                              const std::string& after) {
@@ -869,7 +872,7 @@ std::optional<std::string> firstTopLevelControlChange(
             std::to_string(primary.coordinationTasks.size()),
             std::to_string(repair.coordinationTasks.size()));
     }
-    if (primary.workTasks.size() != repair.workTasks.size()) {
+    if (!allowRegrouping && primary.workTasks.size() != repair.workTasks.size()) {
         return changed("workTasks count", std::to_string(primary.workTasks.size()),
             std::to_string(repair.workTasks.size()));
     }
@@ -896,6 +899,38 @@ std::optional<ManifestTurnShortfall> roleConflictTurnShortfall(
         request.providerBudgetGuard->usage());
 }
 
+// A Run-wide shortage requires a smaller reservation, not fewer deliverables.
+// Compare the parsed contracts before any compiler/binder normalizations.
+bool preservesCapacityWork(const ExecutionManifestDraft& before, const ExecutionManifestDraft& after)
+{
+    const bool regroup = before.workTasks.size() != after.workTasks.size();
+    if (firstTopLevelControlChange(before, after, regroup)) return false;
+    if (regroup) {
+        if (!canRegroupForCapacity(before, after)) return false;
+        const auto flatten = [](const ExecutionManifestDraft& draft) {
+            std::vector<std::filesystem::path> writes;
+            ExecutionAcceptanceContract contract;
+            for (const auto& task : draft.workTasks) {
+                writes.insert(writes.end(), task.writePaths.begin(), task.writePaths.end());
+                const auto& checks = task.acceptanceContract.requirements;
+                contract.requirements.insert(contract.requirements.end(), checks.begin(), checks.end());
+            }
+            return std::pair{std::move(writes), std::move(contract)};
+        };
+        const auto [beforeWrites, beforeChecks] = flatten(before);
+        const auto [afterWrites, afterChecks] = flatten(after);
+        return equalPathList(beforeWrites, afterWrites)
+            && equalAcceptanceContract(beforeChecks, afterChecks);
+    }
+    for (std::size_t i = 0; i < before.coordinationTasks.size(); ++i)
+        if (!equalCoordinationTask(before.coordinationTasks[i], after.coordinationTasks[i])) return false;
+    for (std::size_t i = 0; i < before.workTasks.size(); ++i) {
+        if (!equalWorkTask(before.workTasks[i], after.workTasks[i],
+                /*allowReadReclassification=*/true)) return false;
+    }
+    return true;
+}
+
 // MW-P3A package 3 (Monotonic Repair): when every primary finding names a
 // concrete task, the repair may change those tasks but must preserve the
 // complete allocation and contract of every other task, as well as the
@@ -911,6 +946,12 @@ common::Result<void> validateMonotonicDraftChange(
     const ExecutionManifestDraft& repair,
     const std::vector<ExecutionManifestFinding>& primaryFindings)
 {
+    if (std::any_of(primaryFindings.begin(), primaryFindings.end(),
+            [](const auto& finding) { return finding.code == "planner.capacity_run_wide"; })
+        && !preservesCapacityWork(primary, repair)) {
+        return common::Result<void>::failure({"planner.repair_regressed",
+            "Capacity repair changed protected work, assignments or verification requirements"});
+    }
     if (isGraphWideRepair(primaryFindings) || primaryFindings.empty()) {
         return common::Result<void>::ok();
     }
@@ -1013,6 +1054,27 @@ bool introducesUnrelatedFinding(
                        repairedIdentity)
                 == primaryIdentities.end();
         });
+}
+
+// Called only after both monotonic checks passed. A different diagnostic
+// message is not progress. Require fewer rows and a resolved identity.
+bool madeValidationProgress(
+    const std::vector<ExecutionManifestFinding>& before,
+    const std::vector<ExecutionManifestFinding>& after,
+    const std::optional<ManifestTurnShortfall>& previousShortfall,
+    const std::optional<ManifestTurnShortfall>& currentShortfall)
+{
+    if (before.empty() || after.empty()) return false;
+    if (previousShortfall && currentShortfall)
+        return currentShortfall->deficit() < previousShortfall->deficit();
+    if (after.size() >= before.size() || isGraphWideRepair(before) || isGraphWideRepair(after))
+        return false;
+    return std::any_of(before.begin(), before.end(), [&](const auto& previous) {
+        const auto identity = findingIdentity(previous);
+        return std::none_of(after.begin(), after.end(), [&](const auto& current) {
+            return findingIdentity(current) == identity;
+        });
+    });
 }
 
 constexpr std::size_t kMaximumNoChangesSubmissionBytes = 2ULL * 1024 * 1024;
@@ -1646,7 +1708,8 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
     };
 
     const auto runAttempt = [&](providers::IProviderAgentSession& providerSession,
-                                providers::ProviderAgentSessionRequest attemptRequest)
+                                providers::ProviderAgentSessionRequest attemptRequest,
+                                bool finalValidation = false)
         -> AttemptResult {
         // Local to this invocation: reset for every call to runAttempt, so a
         // repair session starts with zero of its own inspected evidence
@@ -1773,11 +1836,11 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                             return std::find(allowed.begin(), allowed.end(), call.toolName)
                                 != allowed.end();
                         });
-                    if (!everyCallAllowed) {
+                    if (turn.toolCalls.empty() || !everyCallAllowed) {
                         return {false, false, false, {},
                                 "planner.forced_terminal_turn_violated",
-                                "Planner requested a tool outside the Backend-forced "
-                                "terminal-only policy for this turn"};
+                                "Planner failed to supply an allowed terminal tool call "
+                                "on a Backend-forced terminal turn"};
                     }
                 }
                 totalCalls += turn.toolCalls.size();
@@ -1872,8 +1935,8 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                 // reopen unrestricted inspection merely by starting a fresh
                 // session.
                 std::optional<providers::NextTurnToolPolicy> forcedPolicy;
-                if (turnBudgetPartition
-                        && persistedTurns >= turnBudgetPartition->inspectionBoundaryTurn) {
+                if (finalValidation || (turnBudgetPartition
+                        && persistedTurns >= turnBudgetPartition->inspectionBoundaryTurn)) {
                     providers::NextTurnToolPolicy policy;
                     policy.allowedToolNames = forcedTerminalToolNames();
                     policy.disallowParallelToolCalls = true;
@@ -1931,7 +1994,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
     // the duration of this plan() call. Package 3 compares it with the next
     // validation repair without persisting either provider submission.
     std::optional<ExecutionManifestDraft> evaluatedDraft;
-    // Set only while the one validation repair is evaluated: the rejected primary draft and its
+    // Set while a validation repair is evaluated: the most recently rejected draft and its
     // findings, so the repair's non-authoritative numeric controls can be restored before the
     // monotonic guard compares the drafts (ExecutionManifestRepairControls.hpp).
     struct RepairBaseline {
@@ -1940,6 +2003,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
     };
     std::optional<RepairBaseline> repairBaseline;
     std::optional<ManifestTurnShortfall> roleShortfall;
+    std::optional<ManifestTurnShortfall> capacityShortfall;
 
     auto evaluateSubmission = [&](const AttemptResult& attempt)
         -> common::Result<PlanningCandidate> {
@@ -1947,6 +2011,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         outcome.normalizations.clear();
         evaluatedDraft.reset();
         roleShortfall.reset();
+        capacityShortfall.reset();
         if (!attempt.submitted) {
             return common::Result<PlanningCandidate>::failure(
                 {attempt.errorCode, attempt.errorMessage});
@@ -2169,7 +2234,8 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         if (request.providerBudgetGuard) {
             auto capacityFindings = manifestCapacityFindings(
                 manifestDraft, request.providerBudgetGuard->policy(),
-                request.providerBudgetGuard->usage());
+                request.providerBudgetGuard->usage(),
+                ManifestRetryReservation::OneProtectedRetry, &capacityShortfall);
             if (!capacityFindings.empty()) {
                 outcome.findings.insert(outcome.findings.end(),
                     std::make_move_iterator(capacityFindings.begin()),
@@ -2203,31 +2269,55 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         outcome.lastFindings = outcome.findings;
     }
 
-    // Missing a terminal action is a protocol/terminalization failure, not a
-    // malformed submitted graph. Give it one independently-bounded recovery
-    // without consuming the one validation repair. This closes the real-run
-    // chain where primary Stop used the sole old repair and that repair's
-    // invalid Manifest could no longer receive its own findings. Both budgets
-    // are finite and every recovered submission still passes the exact same
-    // parser, validator, and no-op evidence gates above.
+    // At most two recovery sessions in total. The spare terminalization slot
+    // may finish an improving validation repair, never restart a failed Run.
     bool terminalizationRecoveryUsed = false;
     bool validationRepairUsed = false;
-    while (!candidate.success()) {
+    bool progressed = false;
+    const auto primaryTurns = persistedTurns;
+    while (!candidate.success() && outcome.repairAttempts < 2) {
         // AG-17.0: a deterministic Backend policy decision cannot be fixed by
         // a second provider turn - end planning before any repair session is
         // created, so the provider was called exactly once.
         if (isNonRepairableSubmissionFailure(candidate.error()->code)) break;
         const bool terminalizationRecovery =
             candidate.error()->code == "planner.missing_submission";
+        const bool finalValidation = !terminalizationRecovery && validationRepairUsed;
         if (terminalizationRecovery) {
             if (terminalizationRecoveryUsed) break;
             terminalizationRecoveryUsed = true;
+        } else if (finalValidation) {
+            if (!progressed || !turnBudgetPartition) break;
+            if (stopToken.stop_requested()) {
+                finishAudit(AgentToolSessionState::Interrupted);
+                outcome.cancelled = true;
+                outcome.errorMessage = "Planning cancelled";
+                fillEvidence();
+                return outcome;
+            }
+            const auto active = request.providerBudgetGuard->checkActive();
+            if (!active.success()) {
+                finishAudit(AgentToolSessionState::Interrupted);
+                outcome.errorCode = active.error()->code;
+                outcome.errorMessage = active.error()->message;
+                fillEvidence();
+                return outcome;
+            }
+            // The final session may inspect once and must then submit. Protect
+            // both the four-turn recovery allowance and the full worker floor,
+            // including turns spent on the shared guard before plan() began.
+            constexpr std::uint64_t needed = 2;
+            const auto used = request.providerBudgetGuard->usage();
+            const auto plannerLimit = turnBudgetPartition->runWideMaxTurns
+                - turnBudgetPartition->workerReserveTurns;
+            if (!used.usageAuthoritative || used.turnsStarted > plannerLimit - needed
+                || persistedTurns - primaryTurns > turnBudgetPartition->recoveryReserveTurns - needed)
+                break;
         } else {
-            if (validationRepairUsed) break;
             validationRepairUsed = true;
         }
 
-        // Capture the rejected typed draft immediately before its one
+        // Capture the latest rejected typed draft immediately before each
         // validation-repair session. A terminalization recovery has no typed
         // submission to constrain; if that recovery produces an invalid
         // draft, the following validation iteration captures it here.
@@ -2235,6 +2325,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
             ? std::optional<ExecutionManifestDraft> {}
             : evaluatedDraft;
         const auto monotonicBaseFindings = outcome.findings;
+        const auto previousShortfall = capacityShortfall;
 
         const std::string rejectionCode = candidate.error()->code;
         const std::string rejectionMessage = candidate.error()->message;
@@ -2282,7 +2373,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         // Real-Run incident (Run a739e790-db80-4efd-a98f-5d91af2e5e86,
         // 2026-09-14): a session that legitimately batches many parallel
         // tool calls into one turn can exceed maxToolCallsPerTurn and hard-
-        // fail before any useful work. The one bounded repair session is a
+        // fail before any useful work. Each bounded repair session is a
         // structural guarantee, not just a bigger ceiling: forcing at most
         // one tool call per turn here means this specific wall can never be
         // hit again on the repair attempt, regardless of how many files the
@@ -2310,18 +2401,21 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                       "verify-and-report, or broad root-ownership tasks merely to produce "
                       "a non-empty graph.";
         } else {
-            repair << "\n\n# One bounded validation repair\n"
+            repair << (finalValidation ? "\n\n# Bounded final validation repair\n"
+                                       : "\n\n# One bounded validation repair\n")
                    << "The previous terminal submission was rejected with "
                    << rejectionCode << ": " << rejectionMessage
                    << ". Correct the rejected shape or graph constraints. Submit a "
                       "Manifest only for concrete remaining execution work, with clean "
                       "forward-slash workspace-relative writePaths that are neither root, "
-                      "absolute, dotted, globbed, nor equal/ancestor/descendant overlaps. "
-                      "This repair is monotonic: when the findings name concrete task ids, "
-                      "change only those tasks and preserve every unrelated task and all "
-                      "top-level controls exactly. The Backend rejects the repair as "
-                      "planner.repair_regressed if it rewrites unrelated allocation or "
-                      "trades the reported finding for a new one.";
+                      "absolute, dotted, globbed, nor equal/ancestor/descendant overlaps. ";
+            if (!previousShortfall) {
+                repair << "This repair is monotonic: when the findings name concrete task ids, "
+                          "change only those tasks and preserve every unrelated task and all "
+                          "top-level controls exactly. The Backend rejects the repair as "
+                          "planner.repair_regressed if it rewrites unrelated allocation or "
+                          "trades the reported finding for a new one.";
+            }
             // A shape/field rejection (manifest.*/acceptance.*) gets an
             // explicit schema restatement here, not just the system prompt's
             // own wording: a repair session that already produced one
@@ -2748,12 +2842,17 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                           "exists in the baseline; a new file costs nothing), plus one terminal "
                           "turn, and all tasks share the Run's turn budget. Reduce the required "
                           "reads: keep only files a task must read before it proposes; move "
-                          "optional context into referencePaths (those are not counted); split a "
-                          "task that writes many existing files into smaller tasks, or drop "
-                          "work that is not essential. When you remove a path from "
-                          "a task's required reads, also remove it from that task's "
-                          "requiredOutputs unless the task writes it. Keep every task the findings "
-                          "do not name exactly as submitted. Resubmit one complete Manifest.";
+                          "optional context into referencePaths. Keep all work, assignments, "
+                          "dependencies, top-level controls, writes and acceptance checks. "
+                          "With the same task count, change only baselineRequiredReadPaths and "
+                          "referencePaths. "
+                          "Regroup tasks only if all are independent proposals for the same role "
+                          "and assignee without coordination, bootstrap, excluded or deferred paths. "
+                          "Keep writes and requirements in their original order and preserve all "
+                          "acceptance criteria and contextReferences from every original task "
+                          "whose writes the new task receives. Its objective must be the exact "
+                          "original objective text, joined with a newline in original task order "
+                          "when combining tasks. Resubmit one complete Manifest.";
             }
             if (request.allowEvidenceBackedNoChanges) {
                 repair << " If the CURRENT task is already satisfied, you may instead call "
@@ -2763,8 +2862,9 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                 repair << " This Run requires submit_execution_manifest_draft; "
                           "submit_no_changes_needed is not accepted.";
             }
-            repair << " Call exactly one standalone terminal tool. This is the only "
-                      "validation repair.";
+            repair << " Call exactly one standalone terminal tool.";
+            if (finalValidation)
+                repair << " This is the final validation repair. Submit now or after one inspection.";
         }
         if (!rejectionFindings.empty()) {
             repair << " Rejection findings:";
@@ -2780,7 +2880,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         if (monotonicBaseDraft.has_value()) {
             repairBaseline = RepairBaseline {*monotonicBaseDraft, monotonicBaseFindings};
         }
-        attempt = runAttempt(*repairSession, std::move(repairRequest));
+        attempt = runAttempt(*repairSession, std::move(repairRequest), finalValidation);
         if (attempt.cancelled || (!attempt.submitted && !attempt.rejected)) {
             finishAudit(AgentToolSessionState::Interrupted);
             outcome.cancelled = attempt.cancelled;
@@ -2799,7 +2899,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
             // Typed structural comparison needs two parsed drafts, but the
             // finding-identity guard does not. In particular, a parser-level
             // primary rejection such as manifest.missing_field has no
-            // monotonicBaseDraft; its one bounded repair must still be
+            // monotonicBaseDraft; its repair must still be
             // rejected if it merely trades that defect for an unrelated
             // validation failure.
             const auto monotonic =
@@ -2813,11 +2913,15 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
             if (!monotonic.success() || newFinding) {
                 const std::string message = !monotonic.success()
                     ? monotonic.error()->message
-                    : "Planner repair introduced a finding unrelated to the primary rejection";
+                    : "Planner repair introduced a finding unrelated to the preceding rejection";
                 outcome.findings.insert(outcome.findings.begin(), {
                     "planner.repair_regressed", message, std::nullopt});
                 candidate = common::Result<PlanningCandidate>::failure(
                     {"planner.repair_regressed", message});
+            } else if (!candidate.success() && monotonicBaseDraft && evaluatedDraft
+                       && outcome.repairAttempts == 1) {
+                progressed = madeValidationProgress(monotonicBaseFindings, outcome.findings,
+                    previousShortfall, capacityShortfall);
             }
         }
         if (!candidate.success()) {

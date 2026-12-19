@@ -18,9 +18,9 @@
 // any provider dispatch, purely from the frozen Run-wide maxTurns - never
 // from a user prompt, a per-provider special case, or the content of any
 // specific Run. The policy id also versions the forced-terminal wire
-// semantics used at that boundary; v3 keeps v2's provider-native named-tool
-// forcing and caps Planner inspection so every turn added above the original
-// 24-turn profile increases the downstream worker reserve instead.
+// semantics used at that boundary. v4 keeps the v3 partition and allows
+// a spare recovery slot to finish a progressing validation repair. That
+// last session must submit after at most one inspection turn.
 
 #include "ai/common/Result.hpp"
 
@@ -31,7 +31,7 @@
 namespace ai::application {
 
 inline constexpr std::string_view kPlannerTurnBudgetPartitionPolicyId =
-    "planner_turn_budget_partition_v3";
+    "planner_turn_budget_partition_v4";
 
 // Fixed Backend-owned reserves. None of these is overridable by a user
 // prompt, a saved Execution Profile, or a per-Run/per-provider special case.
@@ -39,17 +39,15 @@ inline constexpr std::string_view kPlannerTurnBudgetPartitionPolicyId =
 //   - kPlannerTerminalTurnReserve: the one turn reserved for the Planner's
 //     own Backend-forced terminal submission the instant the inspection
 //     boundary below is crossed.
-//   - kPlannerRecoveryTurnReserve: covers the two independently-bounded
-//     recovery mechanisms ExecutionManifestPlanner::plan() already supports
-//     (one terminalization recovery for a missing terminal call, one
-//     validation repair for a rejected typed submission). Each recovery
+//   - kPlannerRecoveryTurnReserve: at most two recovery sessions, one of
+//     which may be used for a missing terminal call. Each recovery
 //     opens a fresh provider session whose own first turn (beginSession(),
 //     which cannot carry a NextTurnToolPolicy - see IProviderAgentSession)
-//     is unrestricted, and whose very next turn is always Backend-forced
-//     terminal, because by the time any recovery starts this deep into the
-//     partition the shared inspection boundary has always already been
-//     crossed. So each recovery costs at most 2 turns, and both together
-//     cost at most 4.
+//     is unrestricted. Beyond the shared inspection boundary the next
+//     turn must be terminal, so at most four recovery turns are reserved
+//     there. An earlier first repair may use unused inspection turns.
+//     A second validation repair always forces submission after at most
+//     one inspection, even before the shared boundary.
 //   - kPlannerMinimumWorkerTurnReserve: turns guaranteed to remain in the SAME
 //     shared ProviderSessionBudgetGuard for downstream Manifest workers
 //     after the Planner returns, whether planning succeeds or is exhausted.

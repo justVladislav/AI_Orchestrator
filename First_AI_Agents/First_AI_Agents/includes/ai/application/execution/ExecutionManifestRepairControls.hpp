@@ -23,9 +23,14 @@
 namespace ai::application {
 
 // True when the primary findings ask for a graph-wide repair: some finding names no task, or is a
-// graph-level code whose fix can reshape more than the task it names. Such a repair may legitimately
-// change anything, so neither the monotonic guard nor the control restoration constrains it.
+// graph-level code whose fix can reshape more than the task it names. A capacity
+// repair still has to preserve the work and verification contract.
 [[nodiscard]] bool isGraphWideRepair(const std::vector<ExecutionManifestFinding>& primaryFindings);
+
+// A change of task count for capacity may regroup independent proposals only.
+// The Planner separately compares their ordered writes and typed requirements.
+[[nodiscard]] bool canRegroupForCapacity(
+    const ExecutionManifestDraft& primary, const ExecutionManifestDraft& repair);
 
 // Restores the three numeric controls of `repair` from `primary` and returns one audit line per
 // restored field. Applies only to a task-scoped repair (non-empty findings, not graph-wide). A field

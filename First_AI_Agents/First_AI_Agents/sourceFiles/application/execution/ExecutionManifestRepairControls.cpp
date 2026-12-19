@@ -125,6 +125,51 @@ bool isGraphWideRepair(const std::vector<ExecutionManifestFinding>& primaryFindi
     });
 }
 
+bool canRegroupForCapacity(
+    const ExecutionManifestDraft& primary, const ExecutionManifestDraft& repair)
+{
+    if (primary.workTasks.empty() || repair.workTasks.empty()) return false;
+    const auto& first = primary.workTasks.front();
+    const auto independent = [&](const ExecutionManifestDraft& draft) {
+        return draft.coordinationTasks.empty() && !draft.bootstrapDeclaration
+            && std::all_of(draft.workTasks.begin(), draft.workTasks.end(), [&](const auto& task) {
+                return task.requestedCapability == ManifestDraftCapability::Propose
+                    && !task.writePaths.empty() && task.dependencies.empty()
+                    && task.proposedDependencyReadPaths.empty()
+                    && task.excludedPaths.empty() && task.deferredPaths.empty()
+                    && task.role == first.role && task.assigneeMemberId == first.assigneeMemberId
+                    && task.acceptanceContract.schemaVersion == first.acceptanceContract.schemaVersion;
+            });
+    };
+    if (!independent(primary) || !independent(repair)) return false;
+    // Keep the objective and supporting context of every original task
+    // whose outputs are assigned to a new task. Require the exact text so
+    // regrouping cannot silently rewrite the purpose of the work.
+    for (const auto& next : repair.workTasks) {
+        std::string objective;
+        std::unordered_set<std::string> criteria;
+        std::unordered_set<std::string> context;
+        for (const auto& prior : primary.workTasks) {
+            const bool sharesWrite = std::any_of(prior.writePaths.begin(), prior.writePaths.end(),
+                [&](const auto& path) {
+                    return std::find(next.writePaths.begin(), next.writePaths.end(), path)
+                        != next.writePaths.end();
+                });
+            if (!sharesWrite) continue;
+            if (!objective.empty()) objective += '\n';
+            objective += prior.objective;
+            criteria.insert(prior.acceptanceCriteria.begin(), prior.acceptanceCriteria.end());
+            context.insert(prior.contextReferences.begin(), prior.contextReferences.end());
+        }
+        if (next.objective != objective
+            || criteria != std::unordered_set<std::string>(
+                next.acceptanceCriteria.begin(), next.acceptanceCriteria.end())
+            || context != std::unordered_set<std::string>(
+                next.contextReferences.begin(), next.contextReferences.end())) return false;
+    }
+    return true;
+}
+
 std::vector<std::string> restoreNonAuthoritativeRepairControls(
     const ExecutionManifestDraft& primary,
     ExecutionManifestDraft& repair,

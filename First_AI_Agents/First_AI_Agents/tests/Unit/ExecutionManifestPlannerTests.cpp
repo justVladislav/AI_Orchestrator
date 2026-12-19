@@ -4218,15 +4218,15 @@ void testInvalidSubmissionOnForcedTerminalTurnStillFailsClosedWithinRecoveryRese
         "An exhausted repair must never freeze a Manifest");
 }
 
-void testTurnBudgetPartitionV3CapsInspectionAndDirectsSurplusToWorkers()
+void testTurnBudgetPartitionCapsInspectionAndDirectsSurplusToWorkers()
 {
     const auto original = partitionPlannerTurnBudget(24);
     require(original.success(), "The established 24-turn partition must remain valid");
-    require(original.value().policyId == "planner_turn_budget_partition_v3",
-        "The fingerprinted partition identity must advance to v3");
+    require(original.value().policyId == "planner_turn_budget_partition_v4",
+        "The new forced terminal policy must be visible to the planning fingerprint");
     require(original.value().inspectionTurns == 15
             && original.value().workerReserveTurns == 4,
-        "v3 must preserve the established 24-turn 15/4 partition");
+        "v4 must preserve the established 24-turn 15/4 partition");
 
     const auto expanded = partitionPlannerTurnBudget(40);
     require(expanded.success(), "The 40-turn Stage 4B partition must be valid");
@@ -5114,6 +5114,175 @@ void testRoleConflictWithoutBaselineCannotEstimateWriteCosts()
         "Without a baseline only the final admission should report insufficient capacity");
 }
 
+// Two independent paths conflict. The second correction must use the latest
+// draft as its baseline: once task a is fixed, it is outside the repair scope.
+void testProgressiveRoleRepairNarrowsScopeAndAccountsForAllTurns()
+{
+    const auto task = [](const std::string& id, bool conflict) {
+        const auto path = "src/" + id + ".cpp";
+        return taskJsonWithScope(id, path, {}, {},
+            conflict ? std::vector<std::string>{path} : std::vector<std::string>{}, {});
+    };
+    const auto primary = manifestJson({task("a", true), task("b", true)});
+    const auto partial = manifestJson({task("a", false), task("b", true)});
+    const auto fixed = manifestJson({task("a", false), task("b", false)});
+    const auto changed = replaceOnce(fixed, "Complete a", "Replan a");
+    for (const auto& last : {fixed, changed, partial}) {
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, primary)});
+        fixture.addSession({submitTurn(1, partial)});
+        fixture.addSession({submitTurn(2, last)});
+        auto input = requestWithBaselineFiles({"src/a.cpp", "src/b.cpp"});
+        input.providerBudgetGuard = capacityGuard(20, false);
+        const auto outcome = fixture.planner.plan(input, {});
+        require(outcome.repairAttempts == 2 && outcome.totalTurns == 3
+                && fixture.sessionFactory.createCalls == 3
+                && input.providerBudgetGuard->usage().turnsStarted == 3
+                && outcome.usage.inputTokens == 21 && outcome.usage.outputTokens == 9,
+            "Strictly fewer role conflicts must earn one final correction on the same budget");
+        require(outcome.primaryFindings.size() == 2
+                && fixture.sessionFactory.log.requests.back().userContent.find("final validation repair")
+                    != std::string::npos,
+            "Do not replace the primary audit or promise another repair");
+        const auto stored = fixture.manifests.findForRun("planner-run");
+        require(outcome.success == (last == fixed) && stored.success()
+                && stored.value().has_value() == outcome.success,
+            "Only the narrowed, fully valid repair may freeze");
+        if (last == changed)
+            require(outcome.lastRejectionCode == "planner.repair_regressed",
+                "The second repair must leave the fixed task alone");
+        if (last == partial)
+            require(outcome.errorCode == "planner.repair_exhausted",
+                "No third validation repair even if the second one stalls");
+    }
+
+    // A prior caller may have used turns on the same guard. At 13+2 of
+    // 20 spent, another two turns would cross the four-turn worker floor.
+    const auto checkStop = [&](std::shared_ptr<ProviderSessionBudgetGuard> guard) {
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, primary)});
+        fixture.addSession({submitTurn(1, partial)});
+        auto input = requestWithBaselineFiles({"src/a.cpp", "src/b.cpp"});
+        input.providerBudgetGuard = std::move(guard);
+        const auto outcome = fixture.planner.plan(input, {});
+        require(!outcome.success && outcome.lastRejectionCode == "manifest.conflicting_path_role"
+                && outcome.repairAttempts == 1 && fixture.sessionFactory.createCalls == 2,
+            "Never open an extra session without authoritative budget and worker headroom");
+    };
+    checkStop(nullptr);
+    ProviderExecutionBudgetPolicy policy;
+    policy.maxTurns = 20;
+    ProviderExecutionBudgetUsage used;
+    used.turnsStarted = used.turnsCompleted = 13;
+    checkStop(std::make_shared<ProviderSessionBudgetGuard>(policy, used));
+    used.turnsStarted = used.turnsCompleted = 0;
+    used.usageAuthoritative = false;
+    checkStop(std::make_shared<ProviderSessionBudgetGuard>(policy, used));
+
+    Fixture fixture;
+    fixture.addSession({submitTurn(0, primary)});
+    fixture.addSession({submitTurn(1, partial)});
+    fixture.addSession({toolTurn(2, "inspect", "workspace_read_file", R"({"path":"README.md"})"),
+                        submitTurn(3, fixed)});
+    auto input = requestWithBaselineFiles({"src/a.cpp", "src/b.cpp"});
+    input.providerBudgetGuard = capacityGuard(20, false);
+    const auto outcome = fixture.planner.plan(input, {});
+    const auto& policies = fixture.sessionFactory.log.nextTurnPolicies;
+    require(outcome.success && outcome.totalTurns == 4 && policies.size() == 1
+            && policies.front().has_value() && auditedTurns(fixture).size() == 4,
+        "The final session must force a terminal answer after one inspection, even early in planning");
+
+    Fixture emptyCall;
+    emptyCall.addSession({submitTurn(0, primary)});
+    emptyCall.addSession({submitTurn(1, partial)});
+    auto empty = submitTurn(3, fixed);
+    empty.toolCalls.clear();
+    emptyCall.addSession({toolTurn(2, "inspect", "workspace_read_file", R"({"path":"README.md"})"),
+                          empty, submitTurn(4, fixed)});
+    input.providerBudgetGuard = capacityGuard(20, false);
+    const auto rejected = emptyCall.planner.plan(input, {});
+    require(!rejected.success && rejected.errorCode == "planner.forced_terminal_turn_violated"
+            && rejected.totalTurns == 4 && input.providerBudgetGuard->usage().turnsStarted == 4,
+        "An empty tool batch on a forced turn must not buy a third turn");
+}
+
+void testCapacityProgressIsNetOfTurnsSpentAndBounded()
+{
+    const auto draft = [](std::size_t reads) {
+        return manifestJson({readHeavyTaskJson("a", "src/a.cpp", reads),
+            readHeavyTaskJson("b", "src/b.cpp", reads)});
+    };
+    const auto run = [&](bool recover, bool improve, bool finish) {
+        Fixture fixture;
+        if (recover) fixture.addSession({stopTurn(0)});
+        fixture.addSession({submitTurn(0, draft(5))});
+        fixture.addSession({submitTurn(1, draft(improve ? 4 : 5))});
+        const bool extra = !recover && improve;
+        if (extra) fixture.addSession({submitTurn(2, draft(finish ? 2 : 4))});
+        const auto outcome = fixture.planner.plan(capacityRequest(capacityGuard(20, false)), {});
+        require(outcome.success == (extra && finish)
+                && outcome.repairAttempts == (extra || recover ? 2u : 1u)
+                && fixture.sessionFactory.createCalls == outcome.repairAttempts + 1,
+            "Only a shrinking capacity shortfall with an unused recovery slot may continue");
+        if (!outcome.success)
+            require(!outcome.manifest && outcome.errorCode == "planner.repair_exhausted",
+                "An unfinished repair must not freeze");
+    };
+    run(false, true, true);
+    run(false, false, false);
+    run(false, true, false);
+    run(true, true, false);
+
+    // Saving a read reduces the reservation by two, but inspection and
+    // submission spend both turns. The deficit stays at five (24-19, 22-17).
+    Fixture fixture;
+    fixture.addSession({submitTurn(0, draft(5))});
+    fixture.addSession({toolTurn(1, "inspect", "workspace_read_file", R"({"path":"docs/read-0.md"})"),
+        submitTurn(2, manifestJson({readHeavyTaskJson("a", "src/a.cpp", 4),
+                                  readHeavyTaskJson("b", "src/b.cpp", 5)}))});
+    const auto outcome = fixture.planner.plan(capacityRequest(capacityGuard(20, false)), {});
+    require(!outcome.success && outcome.lastRejectionCode == "planner.capacity_run_wide"
+            && outcome.totalTurns == 3 && outcome.repairAttempts == 1
+            && fixture.sessionFactory.createCalls == 2,
+        "A lower reservation alone must not earn a final session if the deficit is unchanged");
+}
+
+void testCapacityRegroupingCannotDiscardOutputsOrVerification()
+{
+    // Each task reads the same three files. Combining them saves a terminal
+    // turn and the repeated reads while keeping both writes and checks.
+    const auto a = readHeavyTaskJson("a", "src/a.cpp", 3);
+    const auto b = replaceOnce(readHeavyTaskJson("b", "src/b.cpp", 3), "verify-output", "verify-b");
+    auto merged = nlohmann::json::parse(a);
+    merged["objective"] = "Complete a\nComplete b";
+    merged["writePaths"].push_back("src/b.cpp");
+    merged["acceptanceContract"]["requirements"].push_back(
+        nlohmann::json::parse(b)["acceptanceContract"]["requirements"][0]);
+    const auto keepBoth = manifestJson({merged.dump()});
+    merged["objective"] = "Complete a";
+    const auto lostObjective = manifestJson({merged.dump()});
+    merged["objective"] = "Complete a\nComplete b";
+    merged["acceptanceContract"]["requirements"].erase(std::size_t{1});
+    const auto lostCheck = manifestJson({merged.dump()});
+    for (const auto& repair : {keepBoth, lostObjective, lostCheck, manifestJson({a})}) {
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, manifestJson({a, b}))});
+        fixture.addSession({submitTurn(1, repair)});
+        const auto outcome = fixture.planner.plan(capacityRequest(capacityGuard(16, false)), {});
+        require(outcome.primaryRejectionCode == "planner.capacity_run_wide",
+            "The regrouping fixture must actually hit the Run limit");
+        if (repair == keepBoth) {
+            require(outcome.success && outcome.manifest && outcome.manifest->tasks.size() == 1
+                    && outcome.manifest->tasks.front().plannedCreatePaths.size() == 2,
+                "A safe capacity regrouping may keep both outputs in one task");
+        } else {
+            require(!outcome.success && outcome.lastRejectionCode == "planner.repair_regressed"
+                    && outcome.repairAttempts == 1 && !outcome.manifest,
+                "Regrouping must not buy capacity by discarding an objective, output or check");
+        }
+    }
+}
+
 // A pinned Run limit the answer does not fit: rejected as repairable feedback, the one
 // bounded repair re-shapes the work, and only the repaired answer is frozen.
 void testCapacityRefusalIsRepairedBeforeTheManifestIsFrozen()
@@ -5705,7 +5874,7 @@ int main()
     testSharedPreexistingReferenceFileOwnedByNeitherTaskHasNoCycle();
     testRepeatedDependencyCycleExhaustsRepairHonestly();
     testTurnBudgetPartitionForcesTerminalBoundaryBeforeRunWideLimit();
-    testTurnBudgetPartitionV3CapsInspectionAndDirectsSurplusToWorkers();
+    testTurnBudgetPartitionCapsInspectionAndDirectsSurplusToWorkers();
     testWorkerTurnReserveRemainsAfterSuccessfulForcedTerminalSubmission();
     testInsufficientRunWideTurnBudgetFailsBeforeProviderDispatch();
     testInvalidSubmissionOnForcedTerminalTurnStillFailsClosedWithinRecoveryReserve();
@@ -5739,6 +5908,9 @@ int main()
     testRoleConflictWithoutBaselineCannotEstimateWriteCosts();
     testRoleConflictTurnAdviceDoesNotAuthorizeReplanning();
     testRoleConflictRepairGetsScopedTurnShortfall();
+    testProgressiveRoleRepairNarrowsScopeAndAccountsForAllTurns();
+    testCapacityProgressIsNetOfTurnsSpentAndBounded();
+    testCapacityRegroupingCannotDiscardOutputsOrVerification();
         return 0;
     } catch (const std::exception& exception) {
         std::cerr << exception.what() << '\n';
