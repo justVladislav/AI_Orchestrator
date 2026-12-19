@@ -298,11 +298,16 @@ common::Result<ManifestWorkerReservationPlan> admitManifestWorkerReservations(
     return common::Result<ManifestWorkerReservationPlan>::ok(std::move(plan));
 }
 
-std::vector<ExecutionManifestFinding> manifestCapacityFindings(
+namespace {
+
+// Both paths use the same snapshot and reservation rules. Only a validated
+// Manifest can request the authoritative, potentially graph-wide findings.
+std::optional<ManifestTurnShortfall> assessPlannerCapacity(
     const ExecutionManifest& manifest,
     const ProviderExecutionBudgetPolicy& policy,
     const ProviderExecutionBudgetUsage& usage,
-    ManifestRetryReservation retry)
+    ManifestRetryReservation retry,
+    std::vector<ExecutionManifestFinding>* findings)
 {
     // The post-freeze admission is the one authority: ask it with the largest Run-wide
     // limit the policy permits. For an automatic turn limit that is the ceiling the
@@ -315,7 +320,6 @@ std::vector<ExecutionManifestFinding> manifestCapacityFindings(
 
     const std::uint64_t copies =
         retry == ManifestRetryReservation::OneProtectedRetry ? 2 : 1;
-    std::vector<ExecutionManifestFinding> findings;
     std::uint64_t totalReserved = 0;
     std::size_t pendingTasks = 0;
     std::ostringstream perTask;
@@ -326,6 +330,7 @@ std::vector<ExecutionManifestFinding> manifestCapacityFindings(
         // Every pending task reserves its floor once for its first attempt and, under policy
         // v3, once more as its protected retry reservation.
         totalReserved += reserved * copies;
+        if (!findings) continue;
         if (pendingTasks < kListedTasks) {
             perTask << (pendingTasks == 0 ? "" : ", ") << task.id << " " << reserved;
         }
@@ -338,7 +343,7 @@ std::vector<ExecutionManifestFinding> manifestCapacityFindings(
                     << " turn(s) for one worker session. Reduce this task's required reads "
                     << "(move optional context to referencePaths) or split the task so that "
                     << "each part reads and writes far fewer existing files.";
-            findings.push_back({"planner.capacity_task_floor", message.str(), task.id});
+            findings->push_back({"planner.capacity_task_floor", message.str(), task.id});
         }
     }
     if (pendingTasks > kListedTasks) perTask << ", ... (" << pendingTasks << " tasks)";
@@ -347,7 +352,7 @@ std::vector<ExecutionManifestFinding> manifestCapacityFindings(
     const std::uint64_t remaining = usage.turnsStarted <= limit ? limit - usage.turnsStarted : 0;
     // Always added: it carries the totals and the guidance. A task finding implies it (a floor
     // above the session ceiling is above every Run-wide limit, so the sum cannot fit either).
-    {
+    if (findings) {
         std::ostringstream message;
         message << "The tasks need " << totalReserved << " provider turn(s) in total (" << perTask.str();
         if (copies > 1) {
@@ -375,8 +380,31 @@ std::vector<ExecutionManifestFinding> manifestCapacityFindings(
                 << "proposing; optional context belongs in referencePaths), split a task that "
                 << "writes many existing files into smaller tasks, or drop work that is not "
                 << "essential.";
-        findings.push_back({"planner.capacity_run_wide", message.str(), std::nullopt});
+        findings->push_back({"planner.capacity_run_wide", message.str(), std::nullopt});
     }
+    if (totalReserved <= remaining) return std::nullopt;
+    return ManifestTurnShortfall {totalReserved, remaining};
+}
+
+} // namespace
+
+std::optional<ManifestTurnShortfall> estimateManifestTurnShortfall(
+    const ExecutionManifest& manifest,
+    const ProviderExecutionBudgetPolicy& policy,
+    const ProviderExecutionBudgetUsage& usage)
+{
+    return assessPlannerCapacity(manifest, policy, usage,
+        ManifestRetryReservation::OneProtectedRetry, nullptr);
+}
+
+std::vector<ExecutionManifestFinding> manifestCapacityFindings(
+    const ExecutionManifest& manifest,
+    const ProviderExecutionBudgetPolicy& policy,
+    const ProviderExecutionBudgetUsage& usage,
+    ManifestRetryReservation retry)
+{
+    std::vector<ExecutionManifestFinding> findings;
+    assessPlannerCapacity(manifest, policy, usage, retry, &findings);
     return findings;
 }
 

@@ -261,6 +261,18 @@ admitManifestWorkerReservations(
     const ProviderExecutionBudgetUsage& usage,
     ManifestRetryReservation retry = ManifestRetryReservation::OneProtectedRetry);
 
+// Numeric advice for a draft that still needs a task-local correction. Only
+// returned when requiredTurns > remainingTurns. Never grants repair authority.
+struct ManifestTurnShortfall {
+    std::uint64_t requiredTurns;
+    std::uint64_t remainingTurns;
+};
+
+[[nodiscard]] std::optional<ManifestTurnShortfall> estimateManifestTurnShortfall(
+    const ExecutionManifest& manifest,
+    const ProviderExecutionBudgetPolicy& policy,
+    const ProviderExecutionBudgetUsage& usage);
+
 // The Planner-side twin of the admission above, run on the compiled, validated and
 // verification-bound Manifest BEFORE it is accepted and frozen. The decision is the
 // admission's own: it is asked with the largest Run-wide limit the policy permits (the

@@ -876,6 +876,26 @@ std::optional<std::string> firstTopLevelControlChange(
     return std::nullopt;
 }
 
+// A run-wide finding would turn a local repair into a graph-wide one. Give the
+// model the numbers separately, and only for an otherwise well-formed scope.
+std::optional<ManifestTurnShortfall> roleConflictTurnShortfall(
+    const ExecutionManifestPlannerRequest& request,
+    const ExecutionManifest& manifest,
+    const std::vector<ExecutionManifestFinding>& findings)
+{
+    if (!request.providerBudgetGuard || !request.baselineSnapshot || findings.empty())
+        return std::nullopt;
+    for (const auto& finding : findings) {
+        if (finding.code != "manifest.conflicting_path_role"
+            || !finding.taskId || finding.taskId->empty()
+            || std::none_of(manifest.tasks.begin(), manifest.tasks.end(),
+                [&](const auto& task) { return task.id == *finding.taskId; }))
+            return std::nullopt;
+    }
+    return estimateManifestTurnShortfall(manifest, request.providerBudgetGuard->policy(),
+        request.providerBudgetGuard->usage());
+}
+
 // MW-P3A package 3 (Monotonic Repair): when every primary finding names a
 // concrete task, the repair may change those tasks but must preserve the
 // complete allocation and contract of every other task, as well as the
@@ -1919,12 +1939,14 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         std::vector<ExecutionManifestFinding> findings;
     };
     std::optional<RepairBaseline> repairBaseline;
+    std::optional<ManifestTurnShortfall> roleShortfall;
 
     auto evaluateSubmission = [&](const AttemptResult& attempt)
         -> common::Result<PlanningCandidate> {
         // The Backend normalization audit lines describe the latest evaluated submission only.
         outcome.normalizations.clear();
         evaluatedDraft.reset();
+        roleShortfall.reset();
         if (!attempt.submitted) {
             return common::Result<PlanningCandidate>::failure(
                 {attempt.errorCode, attempt.errorMessage});
@@ -2097,6 +2119,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                 std::make_move_iterator(semanticFindings.end()));
         }
         if (!outcome.findings.empty()) {
+            roleShortfall = roleConflictTurnShortfall(request, parsed.value(), outcome.findings);
             return common::Result<PlanningCandidate>::failure(
                 {outcome.findings.front().code, outcome.findings.front().message});
         }
@@ -2467,9 +2490,21 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                 // any change of the task count as planner.repair_regressed - the prompt itself led the
                 // model into the rejection. It now asks for exactly what the guard accepts; a reported
                 // dependency_cycle is a graph-wide finding with its own guidance below.
-                repair << " For manifest.conflicting_path_role: Change ONLY the task(s) named in the "
-                          "findings, and in each of them only the exact path(s) the findings name. "
-                          "Keep every other task exactly as you submitted it and keep the number of "
+                repair << " For manifest.conflicting_path_role: Change ONLY the task(s) named in the findings";
+                if (roleShortfall) {
+                    repair << ". Fix the named path conflicts. Preliminary turn estimate for this draft "
+                              "(including protected retries): " << roleShortfall->requiredTurns
+                           << " required, " << roleShortfall->remainingTurns
+                           << " remaining, shortfall of "
+                           << (roleShortfall->requiredTurns - roleShortfall->remainingTurns)
+                           << " provider turns. Leave room for this repair's own turns. "
+                              "You may move genuinely optional reads from baselineRequiredReadPaths "
+                              "to referencePaths only within the named tasks. "
+                              "Preserve necessary reads, dependencies and all requested work. ";
+                } else {
+                    repair << ", and in each of them only the exact path(s) the findings name. ";
+                }
+                repair << "Keep every other task exactly as you submitted it and keep the number of "
                           "tasks - do not add, remove or merge tasks - because a repair that touches "
                           "an unnamed task or changes the task count is rejected as a regression. "
                           "Within a task, a normalized path may appear in only one of the six "

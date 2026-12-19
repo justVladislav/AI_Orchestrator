@@ -4976,6 +4976,144 @@ bool findingsContain(
         [&](const ExecutionManifestFinding& finding) { return finding.code == code; });
 }
 
+// An existing write plus its exclusion survives normalization. A reserves 5 reads + 1
+// existing write + 1 terminal turn, B reserves 4 reads + 1 terminal turn (new file).
+// With protected retries that is 24 turns. Only A has a role conflict.
+struct RoleConflictPlan {
+    const std::string other = readHeavyTaskJson("b", "src/b.cpp", 4);
+    const std::string primary = manifestJson({
+        taskJsonWithScope("a", "src/a.cpp", {"one", "two", "three", "four", "five"},
+            {}, {"src/a.cpp"}, {}), other});
+    const std::string fixed = taskJsonWithScope("a", "src/a.cpp", {"one", "two"},
+        {"three", "four", "five"}, {}, {});
+
+    ExecutionManifestPlannerRequest planningRequest() const
+    {
+        auto result = requestWithBaselineFiles({"src/a.cpp", "one", "two", "three", "four",
+            "five", "docs/read-0.md", "docs/read-1.md", "docs/read-2.md", "docs/read-3.md"});
+        result.providerBudgetGuard = capacityGuard(20, /*automatic=*/false);
+        return result;
+    }
+};
+
+void testRoleConflictRepairGetsScopedTurnShortfall()
+{
+    const RoleConflictPlan plan;
+    Fixture fixture;
+    fixture.addSession({submitTurn(0, plan.primary)});
+    fixture.addSession({submitTurn(1, manifestJson({plan.fixed, plan.other}))});
+    const auto input = plan.planningRequest();
+    const auto outcome = fixture.planner.plan(input, {});
+    require(outcome.primaryRejectionCode == "manifest.conflicting_path_role"
+            && outcome.primaryFindings.size() == 1 && outcome.primaryFindings.front().taskId == "a",
+        "Turn advice must not widen the primary rejection beyond task a");
+    require(outcome.success && outcome.manifest.has_value() && outcome.repairAttempts == 1
+            && fixture.sessionFactory.log.requests.size() == 2,
+        "Moving three optional reads in a must repair both problems in one session");
+    const auto stored = fixture.manifests.findForRun("planner-run");
+    require(stored.success() && stored.value().has_value()
+            && stored.value()->tasks.size() == 2
+            && stored.value()->tasks[0].requiredReadPaths.size() == 2
+            && stored.value()->tasks[0].referencePaths.size() == 3
+            && stored.value()->tasks[1].requiredReadPaths.size() == 4,
+        "Only the locally repaired plan should be stored");
+    const auto& guard = *input.providerBudgetGuard;
+    const auto admitted = admitManifestWorkerReservations(*stored.value(), {}, guard.policy(), guard.usage());
+    require(admitted.success() && admitted.value().totalReservedTurns == 18
+            && admitted.value().remainingTurns == 18,
+        "After the repair the worker reservations must fit exactly");
+    const auto& prompt = fixture.sessionFactory.log.requests[1].userContent;
+    require(prompt.find("Preliminary turn estimate") != std::string::npos
+            && prompt.find("24 required") != std::string::npos
+            && prompt.find("19 remaining") != std::string::npos
+            && prompt.find("shortfall of 5") != std::string::npos,
+        "Missing preliminary turn estimate for the role conflict: 24 required, 19 remaining, shortfall of 5");
+    require(prompt.find("only within the named tasks") != std::string::npos
+            && prompt.find("baselineRequiredReadPaths to referencePaths") != std::string::npos
+            && prompt.find("do not add, remove or merge tasks") != std::string::npos
+            && prompt.find("only the exact path(s)") == std::string::npos
+            && prompt.find("planner.capacity_run_wide") == std::string::npos
+            && prompt.find("structure itself was accepted") == std::string::npos,
+        "Turn advice must stay local and must not claim structural acceptance");
+}
+
+void testRoleConflictTurnAdviceDoesNotAuthorizeReplanning()
+{
+    const RoleConflictPlan plan;
+    const auto changed = replaceOnce(plan.other, "Complete b", "Rewrite unrelated task b");
+    const auto stillTooLarge = replaceOnce(plan.primary, scopeNoteArray({"src/a.cpp"}), "[]");
+    for (const auto& repair : {manifestJson({plan.fixed, changed}), manifestJson({plan.fixed}), stillTooLarge}) {
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, plan.primary)});
+        fixture.addSession({submitTurn(1, repair)});
+        const auto outcome = fixture.planner.plan(plan.planningRequest(), {});
+        require(!outcome.success && !outcome.manifest.has_value() && outcome.repairAttempts == 1
+                && fixture.sessionFactory.log.requests.size() == 2
+                && outcome.lastRejectionCode == "planner.repair_regressed",
+            "Role advice must not allow a rewrite, task removal or a new capacity rejection");
+        require(findingsContain(outcome.lastFindings, "planner.capacity_run_wide") == (repair == stillTooLarge),
+            "Only the role-only fix should still be over budget");
+        const auto stored = fixture.manifests.findForRun("planner-run");
+        require(stored.success() && !stored.value().has_value(), "Rejected repair must never freeze");
+    }
+}
+
+void testRoleConflictTurnAdviceNeedsReliableShortfall()
+{
+    const RoleConflictPlan plan;
+    const auto check = [&](const ExecutionManifestPlannerRequest& input, bool missingRead) {
+        Fixture fixture;
+        fixture.addSession({submitTurn(0, plan.primary)});
+        fixture.addSession({submitTurn(1, manifestJson({plan.fixed, plan.other}))});
+        const auto outcome = fixture.planner.plan(input, {});
+        require(findingsContain(outcome.primaryFindings, "manifest.conflicting_path_role")
+                && fixture.sessionFactory.log.requests.size() == 2,
+            "The control must reach a validation repair with a role conflict");
+        require(findingsContain(outcome.primaryFindings, "manifest.baseline_required_read_path_not_in_baseline")
+                == missingRead,
+            "Only the incomplete baseline should also reject a required read");
+        const auto& prompt = fixture.sessionFactory.log.requests[1].userContent;
+        require(prompt.find("Preliminary turn estimate") == std::string::npos
+                && prompt.find("only the exact path(s)") != std::string::npos,
+            "No turn hint without a guard, with enough capacity, or with another defect");
+    };
+    auto noGuard = plan.planningRequest();
+    noGuard.providerBudgetGuard.reset();
+    check(noGuard, false);
+    auto automatic = plan.planningRequest();
+    automatic.providerBudgetGuard = capacityGuard(20, /*automatic=*/true);
+    check(automatic, false);
+    auto incomplete = plan.planningRequest();
+    incomplete.baselineSnapshot->files.pop_back();
+    check(incomplete, true);
+}
+
+void testRoleConflictWithoutBaselineCannotEstimateWriteCosts()
+{
+    // Six creates would reserve 12 turns against 11 remaining, but without a
+    // snapshot we cannot tell whether the writes actually target new files.
+    auto input = request();
+    input.providerBudgetGuard = capacityGuard(12, /*automatic=*/false);
+    std::vector<std::string> tasks {
+        taskJsonWithScope("a", "src/a.cpp", {}, {}, {"src/a.cpp"}, {})};
+    for (int i = 1; i < 6; ++i) {
+        const auto id = "other-" + std::to_string(i);
+        tasks.push_back(taskJson(id, "[]", "src/" + id + ".cpp", "propose"));
+    }
+    Fixture fixture;
+    fixture.addSession({submitTurn(0, manifestJson(tasks))});
+    tasks.front() = taskJson("a", "[]", "src/a.cpp", "propose");
+    fixture.addSession({submitTurn(1, manifestJson(tasks))});
+    const auto outcome = fixture.planner.plan(input, {});
+    require(outcome.primaryFindings.size() == 1
+            && outcome.primaryRejectionCode == "manifest.conflicting_path_role"
+            && fixture.sessionFactory.log.requests.size() == 2
+            && fixture.sessionFactory.log.requests[1].userContent.find("Preliminary turn estimate")
+                == std::string::npos
+            && findingsContain(outcome.lastFindings, "planner.capacity_run_wide"),
+        "Without a baseline only the final admission should report insufficient capacity");
+}
+
 // A pinned Run limit the answer does not fit: rejected as repairable feedback, the one
 // bounded repair re-shapes the work, and only the repaired answer is frozen.
 void testCapacityRefusalIsRepairedBeforeTheManifestIsFrozen()
@@ -5597,6 +5735,10 @@ int main()
     testTaskAboveTheBackendCeilingIsNamedAndRepaired();
     testRetryReservationsCountTowardsThePlannerCapacityCheck();
     testCapacityIsNotJudgedWithoutASharedGuard();
+    testRoleConflictTurnAdviceNeedsReliableShortfall();
+    testRoleConflictWithoutBaselineCannotEstimateWriteCosts();
+    testRoleConflictTurnAdviceDoesNotAuthorizeReplanning();
+    testRoleConflictRepairGetsScopedTurnShortfall();
         return 0;
     } catch (const std::exception& exception) {
         std::cerr << exception.what() << '\n';
