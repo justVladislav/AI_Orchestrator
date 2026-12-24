@@ -207,6 +207,7 @@ set(APPLICATION_SOURCES
     sourceFiles/application/execution/TaskRouteResolver.cpp
     sourceFiles/application/execution/ExecutionOutputLimits.cpp
     sourceFiles/application/providers/RoleLoopProbeScenario.cpp
+    sourceFiles/application/providers/RoleLoopProbeRunner.cpp
     sourceFiles/application/execution/LegacyRosterAdapter.cpp
     sourceFiles/application/execution/LegacyConversionRecord.cpp
     sourceFiles/application/execution/ManifestMemberUsage.cpp
@@ -1659,6 +1660,18 @@ if(AI_ORCHESTRATOR_BUILD_REAL_AGENT_SESSIONS)
     ai_orchestrator_configure_target(OpenAICompatibleValidatedSession_tests)
     add_test(NAME OpenAICompatibleValidatedSession_tests COMMAND OpenAICompatibleValidatedSession_tests)
     set_tests_properties(OpenAICompatibleValidatedSession_tests PROPERTIES TIMEOUT 120)
+
+    # R1-B/C 3c: the synchronous RoleLoopProbeRunner. Part A drives it with a fake session over the real in-memory catalog; part B uses the REAL
+    # OpenAICompatibleAgentSession (ValidateInApplication) over a scripted transport and the REAL ModelAdmittingAgentSessionFactory. No network,
+    # no file system, no threads.
+    add_executable(RoleLoopProbeRunner_tests
+        tests/Unit/RoleLoopProbeRunnerTests.cpp
+    )
+    target_compile_features(RoleLoopProbeRunner_tests PRIVATE cxx_std_20)
+    target_link_libraries(RoleLoopProbeRunner_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(RoleLoopProbeRunner_tests)
+    add_test(NAME RoleLoopProbeRunner_tests COMMAND RoleLoopProbeRunner_tests)
+    set_tests_properties(RoleLoopProbeRunner_tests PROPERTIES TIMEOUT 120)
 
     # L4-c: the pure, bounded tool-argument validator against literal cases AND the REAL product schemas (default read-only ToolRegistry,
     # propose/verification/no-change/scope/diagnostic definitions, the Planner terminals and the draft schema, single and roster), which are

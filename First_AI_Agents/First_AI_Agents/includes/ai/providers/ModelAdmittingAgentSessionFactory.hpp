@@ -29,6 +29,12 @@ namespace ai::providers {
  * Steps 1-6 touch neither the wrapped factory nor any secret and no network. The admission is read once, at creation: a later revoke or edit
  * applies to the NEXT creation, a session already returned keeps its own pin (a Run is stopped by cancelling it). Model edits do not open the
  * provider configuration gate; a write to the provider repository that bypasses the service is outside the gate (the existing boundary).
+ *
+ * Gates (R1-B/C 3b/3c): this factory reads ONLY the provider gate (ProviderCatalogService::configGate()) and only around its own creation step.
+ * Every write of a model record moves a SECOND gate (modelConfigGate(), keyed by the owner's providerId); the factory neither reads nor compares
+ * it. A caller that needs "the stored model did not change while my work ran" (the role-loop probe, RoleLoopProbeRunner) takes both gate states
+ * itself before it reads the catalog and compares them again later; this factory is that caller's admission and identity pin, not its change
+ * detector.
  */
 class ModelAdmittingAgentSessionFactory final : public IProviderAgentSessionFactory {
 public:
