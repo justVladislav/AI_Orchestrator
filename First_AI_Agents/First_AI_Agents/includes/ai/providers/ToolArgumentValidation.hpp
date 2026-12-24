@@ -38,9 +38,65 @@
 #include "ai/common/Result.hpp"
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace ai::providers {
+
+// R1-B: WHY a well-formed arguments document did not satisfy the schema - a closed set of kinds plus a path that is built ONLY from the
+// application's own schema (never from the model's data). It is a diagnostic fact, not a second verdict: the verdict stays the one code
+// agent_session.arguments_schema_mismatch. Only the FIRST violation found is reported (the order of matching is deterministic).
+//   wrong_type            the value's JSON type is not one the schema allows (also a floating-point literal where only integers are allowed)
+//   const_mismatch        the value is not the schema's const
+//   enum_mismatch         the value is none of the schema's enum values
+//   unexpected_property   an object carries a key the schema does not declare while additionalProperties is false; the path names the
+//                         PARENT object and never the key, because the key was chosen by the model
+//   missing_required      a required property is absent; the path names the property (its name comes from the schema)
+//   item_count            an array has fewer than minItems or more than maxItems elements
+//   length                a string is shorter than minLength or longer than maxLength
+//   number_range          an integer is below minimum or above maximum
+//   float_rejected        a floating-point literal reached a node that sets minimum/maximum
+// Path grammar: "$" is the root value; "/name" descends into a declared property; "/[]" descends into the elements of an array. A name from
+// the schema is reduced to [A-Za-z0-9_.:-] (anything else becomes '?') and the whole path is cut at kToolArgumentViolationPathMaxBytes.
+enum class ToolArgumentViolationKind : std::uint8_t {
+    None,
+    WrongType,
+    ConstMismatch,
+    EnumMismatch,
+    UnexpectedProperty,
+    MissingRequired,
+    ItemCount,
+    Length,
+    NumberRange,
+    FloatRejected
+};
+
+inline constexpr std::size_t kToolArgumentViolationPathMaxBytes = 120;
+
+struct ToolArgumentViolation {
+    ToolArgumentViolationKind kind {ToolArgumentViolationKind::None};
+    std::string path;
+};
+
+// The stable lower-case token of a kind ("none" for None). Never contains input. Defined inline HERE (a pure enum-to-text table) so that the
+// Application layer and its tests can print a kind without linking the adapter library that holds the validator itself.
+[[nodiscard]] inline const char* toolArgumentViolationName(ToolArgumentViolationKind kind) noexcept
+{
+    switch (kind) {
+    case ToolArgumentViolationKind::None: return "none";
+    case ToolArgumentViolationKind::WrongType: return "wrong_type";
+    case ToolArgumentViolationKind::ConstMismatch: return "const_mismatch";
+    case ToolArgumentViolationKind::EnumMismatch: return "enum_mismatch";
+    case ToolArgumentViolationKind::UnexpectedProperty: return "unexpected_property";
+    case ToolArgumentViolationKind::MissingRequired: return "missing_required";
+    case ToolArgumentViolationKind::ItemCount: return "item_count";
+    case ToolArgumentViolationKind::Length: return "length";
+    case ToolArgumentViolationKind::NumberRange: return "number_range";
+    case ToolArgumentViolationKind::FloatRejected: return "float_rejected";
+    }
+    return "none";
+}
 
 // All comparisons are inclusive. Bytes refer to the complete JSON text. A "node" is every JSON value (container or scalar), including
 // the values of schema keywords and the elements of const/enum; an object key is not a node. Depth is the maximal nesting of values from
@@ -56,5 +112,10 @@ inline constexpr std::size_t kToolArgumentDataMaxNodes = 65536;
 
 // Performs the same schema check first, then parses and matches the arguments.
 [[nodiscard]] common::Result<void> validateToolArguments(std::string_view schemaJson, std::string_view argumentsJson);
+
+// Same check and the same result as the two-argument form. `violation` (may be null) is cleared first and is filled ONLY when the result is
+// agent_session.arguments_schema_mismatch; every other outcome leaves it at None.
+[[nodiscard]] common::Result<void> validateToolArguments(
+    std::string_view schemaJson, std::string_view argumentsJson, ToolArgumentViolation* violation);
 
 } // namespace ai::providers

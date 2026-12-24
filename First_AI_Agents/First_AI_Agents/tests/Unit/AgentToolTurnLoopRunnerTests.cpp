@@ -3386,6 +3386,57 @@ void testD3AFailedCallKeepsItsSizeFactAndTheSettlementIsUnchanged()
     d3Require(d3Has(outcome.diagnosticWarnings[0], "is near the configured") && d3Has(outcome.diagnosticWarnings[1], "exceeds the configured"), "in that order");
 }
 
+// R1-B: the adapter's own diagnostic of a failed turn reaches the Worker report as ONE content-free line, in the SAME words the Planner report
+// uses (the Planner test in ExecutionManifestPlannerTests.cpp carries the same literal behind its "planner attempt 1: " prefix; the executor adds
+// the Worker's "attempt N: " prefix). The refusal itself - code, message, usage, gap, audit - is exactly the B1 one.
+void testR1BFailedTurnDiagnosticReachesTheWorkerReport()
+{
+    const std::string expectedLine =
+        "turn 1 (after tool result) failed: agent_session.arguments_schema_mismatch; tool=submit_execution_manifest_draft; "
+        "violation=missing_required; field=$/workTasks/[]/id";
+    {   // an argument-schema refusal on the second turn, with a reported usage
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        SessionCallLog log;
+        auto facts = maybeSentFacts(std::make_pair<std::uint64_t, std::uint64_t>(37, 11));
+        facts.diagnostic.available = true;
+        facts.diagnostic.turnIndex = 1;
+        facts.diagnostic.afterToolResult = true;
+        facts.diagnostic.toolName = "submit_execution_manifest_draft";
+        facts.diagnostic.violation = ai::providers::ToolArgumentViolationKind::MissingRequired;
+        facts.diagnostic.fieldPath = "$/workTasks/[]/id";
+        fx.sessionFactory.preparedSessions.push(failingSession({toolUseResponse(0, "call-1")}, "agent_session.arguments_schema_mismatch", std::move(facts), &log));
+        auto request = makeRequest(workspace.path);
+        const auto guard = roomyGuard();
+        request.providerBudgetGuard = guard;
+        std::stop_source ss;
+        const auto outcome = runner.run(std::move(request), ss.get_token(), nullptr, nullptr);
+        d3Require(!outcome.success && outcome.errorCode == "agent_session.arguments_schema_mismatch" && outcome.errorMessage == "scripted failure",
+            "R1-B: the session's own failure is untouched");
+        d3Require(outcome.usage.inputTokens == 8 + 37 && outcome.usage.outputTokens == 4 + 11 && outcome.unrecordedUsageTurns == 0,
+            "R1-B: the usage of the refused answer is counted exactly once, as before");
+        d3Require(log.takeCalls == 1, "R1-B: the failed-turn facts are consumed once");
+        d3Require(outcome.diagnosticWarnings.size() == 1 && outcome.diagnosticWarnings[0] == expectedLine,
+            "R1-B: exactly the one failed-turn line, in the shared wording");
+        d3Require(!d3Has(outcome.errorMessage, "violation=") && !d3Has(outcome.errorMessage, "field="), "R1-B: the line never enters the error message");
+    }
+    {   // an adapter that reports no diagnostic adds no line
+        Fixture fx;
+        TempDir workspace;
+        auto toolExecution = fx.makeToolExecution();
+        auto changeProposals = fx.makeChangeProposals();
+        AgentToolTurnLoopRunner runner(fx.sessionFactory, toolExecution, changeProposals);
+        SessionCallLog log;
+        fx.sessionFactory.preparedSessions.push(failingSession({toolUseResponse(0, "call-1")}, "agent_session.tool_policy_violation", maybeSentFacts(), &log));
+        std::stop_source ss;
+        const auto outcome = runner.run(makeRequest(workspace.path), ss.get_token(), nullptr, nullptr);
+        d3Require(!outcome.success && outcome.diagnosticWarnings.empty(), "R1-B: no diagnostic, no line");
+    }
+}
+
 // The settlement of a failed turn may itself fail (the budget guard's write): that early return happens AFTER the size fact was read.
 void testD3SizeFactIsReadBeforeASettlementEarlyReturn()
 {
@@ -3543,6 +3594,7 @@ int runAgentToolTurnLoopRunnerTests()
     testB1AGuardRefusalOwnsNoSlotAndTakesNoFacts();
     testD3NearLineComesAfterTheLostRecordLineAndChangesNothingElse();
     testD3AFailedCallKeepsItsSizeFactAndTheSettlementIsUnchanged();
+    testR1BFailedTurnDiagnosticReachesTheWorkerReport();
     testD3SizeFactIsReadBeforeASettlementEarlyReturn();
     testD3NoLineWithoutAFactAWindowOrALocalKind();
     testD3RefusedAdmissionReadsNoSizeFact();

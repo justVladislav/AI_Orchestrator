@@ -777,8 +777,9 @@ WorkflowResult ExecutionProfileWorkflowRunner::run(
         // named here even though the stage succeeded.
         std::string reportText = result.finalText;
         if (!result.diagnosticWarnings.empty()) {
-            reportText += "\n\n## Diagnostic warnings\n\nThese notes concern the recording of the run, not its "
-                          "result.\n\n";
+            reportText += "\n\n## Diagnostic warnings\n\nThese notes explain how the provider turns went - why a turn failed "
+                          "and where, how large a request was, a turn record that could not be stored - not what the "
+                          "worker produced.\n\n";
             for (const auto& warning : result.diagnosticWarnings) reportText += "- " + warning + "\n";
         }
         std::optional<ArtifactId> artifactId;

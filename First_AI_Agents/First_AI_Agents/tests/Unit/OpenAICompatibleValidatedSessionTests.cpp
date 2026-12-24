@@ -568,6 +568,112 @@ void refusedBatchUsageTests()
     }
 }
 
+// ---- V9b (R1-B): where and how a refused turn went wrong, as safe facts -------------------------------------------------------------------------
+// The adapter reports the zero-based turn that failed, whether it answered a tool result, and - for an argument-schema refusal only - the
+// DECLARED tool name, the violation kind and the schema path. Nothing the model chose (an unexpected key, a value) is ever in these facts, and
+// the refusal itself (code, one send, no call published) is unchanged.
+void failedTurnDiagnosticTests()
+{
+    using providers::ToolArgumentViolationKind;
+    const AgentToolDefinition read = registryTool("workspace_read_file");
+    const AgentToolDefinition counter = customTool("count_items", kCountSchema);
+    const std::vector<AgentToolDefinition> tools = {read, counter};
+    {   // first reply, wrong type at a declared property
+        Rig rig(kOptIn);
+        rig.http->reply(toolTurn(call("c1", "count_items", R"({"n":"x"})")));
+        check(codeOf(rig.begin(requestWith(tools))) == kMismatch && rig.sends() == 1, "V9b: the refusal keeps its code and its one send");
+        const auto facts = rig.session->takeFailedTurnFacts();
+        const auto& diagnostic = facts.diagnostic;
+        check(diagnostic.available && diagnostic.turnIndex == 0 && !diagnostic.afterToolResult, "V9b: the first reply is turn 0, not after a tool result");
+        check(diagnostic.toolName == "count_items" && diagnostic.violation == ToolArgumentViolationKind::WrongType && diagnostic.fieldPath == "$/n",
+            "V9b: the declared tool, wrong_type, the schema path '$/n' (got '" + diagnostic.toolName + "' / '" + diagnostic.fieldPath + "')");
+        check(!rig.session->takeFailedTurnFacts().diagnostic.available, "V9b: consume-once");
+    }
+    {   // a key the model chose is never recorded: the parent path and the kind only
+        Rig rig(kOptIn);
+        rig.http->reply(toolTurn(call("c1", "count_items", R"({"n":1,"zz_model_key":true})")));
+        check(codeOf(rig.begin(requestWith(tools))) == kMismatch, "V9b: an unexpected property is refused");
+        const auto diagnostic = rig.session->takeFailedTurnFacts().diagnostic;
+        check(diagnostic.violation == ToolArgumentViolationKind::UnexpectedProperty && diagnostic.fieldPath == "$", "V9b: the parent path '$' and unexpected_property");
+        check(!has(diagnostic.toolName + diagnostic.fieldPath, "zz_model_key"), "V9b: the model's own key is nowhere in the facts");
+    }
+    {   // the real product tool
+        Rig rig(kOptIn);
+        rig.http->reply(toolTurn(call("c1", "workspace_read_file", R"({"path":1})")));
+        check(codeOf(rig.begin(requestWith(tools))) == kMismatch, "V9b: the real tool's refusal");
+        const auto diagnostic = rig.session->takeFailedTurnFacts().diagnostic;
+        check(diagnostic.toolName == "workspace_read_file" && diagnostic.violation == ToolArgumentViolationKind::WrongType && diagnostic.fieldPath == "$/path",
+            "V9b: the real tool is named by its own definition, path '$/path'");
+    }
+    {   // a missing required property
+        Rig rig(kOptIn);
+        rig.http->reply(toolTurn(call("c1", "count_items", "{}")));
+        check(codeOf(rig.begin(requestWith(tools))) == kMismatch, "V9b: a missing property is refused");
+        const auto diagnostic = rig.session->takeFailedTurnFacts().diagnostic;
+        check(diagnostic.violation == ToolArgumentViolationKind::MissingRequired && diagnostic.fieldPath == "$/n", "V9b: missing_required names '$/n'");
+    }
+    {   // the second call of a batch is the offending one: its tool is named, and no call of the batch is published
+        Rig rig(kOptIn);
+        rig.http->reply(toolTurn(call("c1", "workspace_read_file", R"({"path":"a"})") + "," + call("c2", "count_items", R"({"n":0})")));
+        const auto turn = rig.begin(requestWith(tools));
+        check(codeOf(turn) == kMismatch && !turn.success(), "V9b: the whole batch is refused");
+        const auto diagnostic = rig.session->takeFailedTurnFacts().diagnostic;
+        check(diagnostic.toolName == "count_items" && diagnostic.violation == ToolArgumentViolationKind::NumberRange && diagnostic.fieldPath == "$/n",
+            "V9b: the offending second call is named, number_range at '$/n'");
+    }
+    {   // the same refusal AFTER a tool result: turn 1 and afterToolResult
+        Rig rig(kOptIn);
+        rig.http->reply(toolTurn(call("c1", "workspace_read_file", R"({"path":"a"})")));
+        rig.http->reply(toolTurn(call("c2", "count_items", R"({"n":"x"})")));
+        check(rig.begin(requestWith(tools)).success(), "V9b: the valid first turn");
+        check(!rig.session->takeFailedTurnFacts().diagnostic.available, "V9b: a successful turn leaves no failed-turn facts");
+        check(codeOf(rig.submit({okResult("c1", "workspace_read_file")})) == kMismatch, "V9b: the second turn is refused");
+        const auto diagnostic = rig.session->takeFailedTurnFacts().diagnostic;
+        check(diagnostic.available && diagnostic.turnIndex == 1 && diagnostic.afterToolResult, "V9b: the refusal is turn 1, after a tool result");
+        check(diagnostic.toolName == "count_items" && diagnostic.fieldPath == "$/n", "V9b: ...with its own tool and path");
+    }
+    {   // prose instead of a required tool call: the place is known, no tool or violation is invented
+        Rig first(kOptIn);
+        first.http->reply(textTurn("an answer in prose"));
+        check(codeOf(first.begin(requestWith(tools))) == "agent_session.tool_policy_violation", "V9b: prose at the first reply is a policy violation");
+        const auto firstDiagnostic = first.session->takeFailedTurnFacts().diagnostic;
+        check(firstDiagnostic.available && firstDiagnostic.turnIndex == 0 && !firstDiagnostic.afterToolResult && firstDiagnostic.toolName.empty()
+                  && firstDiagnostic.violation == ToolArgumentViolationKind::None && firstDiagnostic.fieldPath.empty(),
+            "V9b: first-reply prose: turn 0, no tool, no violation");
+
+        Rig later(kOptIn);
+        later.http->reply(toolTurn(call("c1", "workspace_read_file", R"({"path":"a"})")));
+        later.http->reply(textTurn("an answer in prose"));
+        check(later.begin(requestWith(tools)).success(), "V9b: the valid first turn before the prose");
+        check(codeOf(later.submit({okResult("c1", "workspace_read_file")})) == "agent_session.tool_policy_violation", "V9b: prose after a tool result is a policy violation");
+        const auto laterDiagnostic = later.session->takeFailedTurnFacts().diagnostic;
+        check(laterDiagnostic.available && laterDiagnostic.turnIndex == 1 && laterDiagnostic.afterToolResult && laterDiagnostic.toolName.empty()
+                  && laterDiagnostic.violation == ToolArgumentViolationKind::None,
+            "V9b: prose after a result: turn 1, afterToolResult, no tool, no violation");
+    }
+    {   // a refusal that is NOT a schema mismatch leaves the violation fields empty even when the answer reached the decode
+        Rig rig(kOptIn);
+        rig.http->reply(toolTurn(call("c1", "workspace_read_file", nestedArgument(64))));
+        check(codeOf(rig.begin(requestWith(tools))) == kLimit, "V9b: the limit refusal");
+        const auto diagnostic = rig.session->takeFailedTurnFacts().diagnostic;
+        check(diagnostic.available && diagnostic.violation == ToolArgumentViolationKind::None && diagnostic.toolName.empty() && diagnostic.fieldPath.empty(),
+            "V9b: a limit refusal carries the place but no violation");
+    }
+    {   // a transport failure before any answer: the turn is known, nothing else
+        Rig rig(kOptIn);
+        rig.http->script.push_back([](const http::HttpRequest&) {
+            http::HttpResponse response;
+            response.errorMessage = "transport text that must never be shown";
+            response.transportFailure = http::TransportFailure::Other;
+            return response;
+        });
+        check(!rig.begin(requestWith(tools)).success(), "V9b: a transport failure");
+        const auto diagnostic = rig.session->takeFailedTurnFacts().diagnostic;
+        check(diagnostic.available && diagnostic.turnIndex == 0 && !diagnostic.afterToolResult && diagnostic.violation == ToolArgumentViolationKind::None,
+            "V9b: a transport failure at the first turn is reported as turn 0 without a violation");
+    }
+}
+
 // ---- V5: the earlier refusals keep their order and codes ----------------------------------------------------------------------------------
 void orderTests()
 {
@@ -772,6 +878,7 @@ int main()
         validFlowTests();
         argumentRefusalTests();
         refusedBatchUsageTests();
+        failedTurnDiagnosticTests();
         orderTests();
         lateStopTests();
         secretTests();

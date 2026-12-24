@@ -1629,6 +1629,9 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
     // D3-2: the information-only request-size lines of this plan() call (report-only; never an error text, a normalization or a finding), the
     // running number of the fresh sessions (runAttempt calls) they are named after, and the snapshot copied into every returned outcome.
     std::vector<std::string> requestSizeWarnings;
+    // R1-B: one content-free line per failed provider turn (which planner attempt and turn, the closed code and, for an argument-schema
+    // refusal, the tool, the violation kind and the schema path - see describeFailedTurn). Report-only, copied before the request-size lines.
+    std::vector<std::string> failedTurnWarnings;
     std::size_t plannerAttemptNumber = 0;
 
     const auto finishAudit = [&](AgentToolSessionState state) {
@@ -1654,16 +1657,24 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         outcome.totalReturnedBytes = totalBytes;
         outcome.usage = totalUsage;
         outcome.unrecordedUsageTurns = unrecordedUsageTurns;
-        outcome.diagnosticWarnings = requestSizeWarnings;   // a snapshot, never an append: a repeated fillEvidence cannot duplicate a line
+        // a snapshot, never an append: a repeated fillEvidence cannot duplicate a line
+        outcome.diagnosticWarnings = failedTurnWarnings;
+        outcome.diagnosticWarnings.insert(outcome.diagnosticWarnings.end(), requestSizeWarnings.begin(), requestSizeWarnings.end());
     };
 
     // L4-h B1: the settlement of a turn that WAS handed to the session and failed - the same shared component as the worker loop. Called
     // exactly once per real begin/submit failure, never for a refused admission (that owns no slot). A known usage of a refused answer is
     // counted (local aggregate and guard) and audited as a "refused" turn without any content; an unknown one becomes a gap; a new
     // persistence/overflow failure of the guard is returned and replaces the session's own failure code.
-    const auto settleFailedTurn = [&](providers::IProviderAgentSession& providerSession, std::uint64_t requestedMaxOutputTokens)
+    const auto settleFailedTurn = [&](providers::IProviderAgentSession& providerSession, std::uint64_t requestedMaxOutputTokens,
+                                      const common::Error& failure)
         -> std::optional<common::Error> {
         const auto facts = providerSession.takeFailedTurnFacts();
+        if (failedTurnWarnings.size() < 8) {
+            if (auto line = describeFailedTurn(facts, failure.code)) {
+                failedTurnWarnings.push_back("planner attempt " + std::to_string(plannerAttemptNumber) + ": " + *line);
+            }
+        }
         const auto settled = settleFailedProviderTurn(
             facts, totalUsage, request.longContextThresholdInputTokens, unrecordedUsageTurns, request.providerBudgetGuard.get());
         if (settled.countedUsage.has_value()) {
@@ -1749,7 +1760,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
         auto turnResult = providerSession.beginSession(attemptRequest, stopToken);
         observeRequestSize();
         if (!turnResult.success()) {
-            if (const auto budgetError = settleFailedTurn(providerSession, attemptRequest.maxOutputTokens)) {
+            if (const auto budgetError = settleFailedTurn(providerSession, attemptRequest.maxOutputTokens, *turnResult.error())) {
                 turnResult = common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
             }
         }
@@ -1947,7 +1958,7 @@ ExecutionManifestPlannerOutcome ExecutionManifestPlanner::plan(
                     std::move(results), stopToken, forcedPolicy);
                 observeRequestSize();
                 if (!turnResult.success()) {
-                    if (const auto budgetError = settleFailedTurn(providerSession, attemptRequest.maxOutputTokens)) {
+                    if (const auto budgetError = settleFailedTurn(providerSession, attemptRequest.maxOutputTokens, *turnResult.error())) {
                         turnResult = common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
                     }
                 }

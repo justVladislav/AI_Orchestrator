@@ -5629,6 +5629,63 @@ void testD32TheSizeFactIsReadBeforeTheFailedSettlementWhichStaysUnchanged()
     }
 }
 
+// R1-B: the adapter's own diagnostic of a failed turn reaches the Planner report as ONE content-free line, in the same words the Worker report uses
+// (the Worker test lives in AgentToolTurnLoopRunnerTests.cpp with the same literal). The refusal itself - code, message, usage, gap, audit - is
+// exactly the B1 one; the line is report-only and comes BEFORE any request-size line.
+void testR1BFailedTurnDiagnosticReachesThePlannerReport()
+{
+    const std::string expectedLine =
+        "turn 1 (after tool result) failed: agent_session.arguments_schema_mismatch; tool=submit_execution_manifest_draft; "
+        "violation=missing_required; field=$/workTasks/[]/id";
+    {   // an argument-schema refusal on the second turn of the first planner session, with a reported usage
+        Fixture fixture;
+        auto facts = maybeSent(std::make_pair<std::uint64_t, std::uint64_t>(37, 11));
+        facts.diagnostic.available = true;
+        facts.diagnostic.turnIndex = 1;
+        facts.diagnostic.afterToolResult = true;
+        facts.diagnostic.toolName = "submit_execution_manifest_draft";
+        facts.diagnostic.violation = ai::providers::ToolArgumentViolationKind::MissingRequired;
+        facts.diagnostic.fieldPath = "$/workTasks/[]/id";
+        fixture.sessionFactory.sessions.push(failingSession({toolTurn(0, "inspect-0", "workspace_read_file", R"({"path":"README.md"})")},
+            "agent_session.arguments_schema_mismatch", std::move(facts)));
+        armSizes(fixture, {sizeFact(kD32NearBytes), sizeFact(kD32ExceedsBytes)});
+        const auto guard = roomyGuard();
+        auto plannerRequest = localRequest(kD32Window, kD32Output);
+        plannerRequest.providerBudgetGuard = guard;
+        const auto outcome = fixture.planner.plan(plannerRequest, {});
+        require(!outcome.success && outcome.errorCode == "agent_session.arguments_schema_mismatch" && outcome.errorMessage == "scripted failure",
+            "R1-B: the session's own failure is untouched");
+        require(outcome.usage.inputTokens == 7 + 37 && outcome.usage.outputTokens == 3 + 11 && outcome.unrecordedUsageTurns == 0,
+            "R1-B: the usage of the refused answer is counted exactly once, as before");
+        require(outcome.diagnosticWarnings.size() == 3, "R1-B: the failed-turn line and the two request-size lines");
+        if (outcome.diagnosticWarnings.size() == 3) {
+            require(outcome.diagnosticWarnings[0] == "planner attempt 1: " + expectedLine,
+                "R1-B: the failed-turn line comes first with the planner attempt prefix");
+            require(d32Has(outcome.diagnosticWarnings[1], "is near the configured") && d32Has(outcome.diagnosticWarnings[2], "exceeds the configured"),
+                "R1-B: the request-size lines keep their order after it");
+        }
+        require(!d32Has(outcome.errorMessage, "violation=") && !d32Has(outcome.errorMessage, "field="), "R1-B: the line never enters the error message");
+    }
+    {   // prose instead of the required tool call at the FIRST reply: the place is reported, no tool or violation is invented
+        Fixture fixture;
+        auto facts = maybeSent();
+        facts.diagnostic.available = true;
+        facts.diagnostic.turnIndex = 0;
+        facts.diagnostic.afterToolResult = false;
+        fixture.sessionFactory.sessions.push(failingSession({}, "agent_session.tool_policy_violation", std::move(facts)));
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output), {});
+        require(!outcome.success && outcome.errorCode == "agent_session.tool_policy_violation", "R1-B: the prose refusal keeps its code");
+        require(outcome.diagnosticWarnings.size() == 1 && outcome.diagnosticWarnings[0] == "planner attempt 1: turn 0 (first reply) failed: agent_session.tool_policy_violation",
+            "R1-B: the first-reply line names the turn and the code only");
+    }
+    {   // an adapter that reports no diagnostic adds no line (the cloud adapters, old doubles): nothing is invented
+        Fixture fixture;
+        fixture.sessionFactory.sessions.push(failingSession({}, "agent_session.tool_policy_violation", maybeSent()));
+        const auto outcome = fixture.planner.plan(localRequest(kD32Window, kD32Output), {});
+        require(!outcome.success && outcome.diagnosticWarnings.empty(), "R1-B: no diagnostic, no line");
+    }
+}
+
 void testD32SeverityOnlyRisesInASessionAndEveryFreshSessionStartsOver()
 {
     struct Observed {
@@ -5765,6 +5822,7 @@ int main()
     testD32PlannerReportsEachRealCallWithItsActualOutputCeiling();
     testD32UnknownZeroWindowAndOtherKindsSayNothingButTheFactsAreConsumed();
     testD32TheSizeFactIsReadBeforeTheFailedSettlementWhichStaysUnchanged();
+    testR1BFailedTurnDiagnosticReachesThePlannerReport();
     testD32SeverityOnlyRisesInASessionAndEveryFreshSessionStartsOver();
     testD32EveryFreshSessionOfTheIncidentChainHasItsOwnLine();
     testD32TheWarningsSurviveEveryOtherOutcomePath();

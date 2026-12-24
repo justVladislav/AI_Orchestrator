@@ -2,7 +2,9 @@
 
 #include "ai/application/budget/CostCalculation.hpp"
 
+#include <algorithm>
 #include <limits>
+#include <string>
 #include <utility>
 
 namespace ai::application {
@@ -16,7 +18,38 @@ bool isSettlementFailure(const common::Error& error)
     return error.code == "provider_budget.persistence_failed" || error.code == "provider_budget.usage_overflow";
 }
 
+// The closed alphabet of a report token; anything else becomes '?'. Bounded by `maxBytes` (a cut is marked with "...").
+std::string boundedReportToken(std::string_view text, std::size_t maxBytes)
+{
+    std::string out;
+    out.reserve(std::min(text.size(), maxBytes) + 3);
+    for (const char ch : text) {
+        if (out.size() >= maxBytes) {
+            out += "...";
+            break;
+        }
+        const bool plain = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.'
+            || ch == ':' || ch == '-' || ch == '$' || ch == '/' || ch == '[' || ch == ']';
+        out.push_back(plain ? ch : '?');
+    }
+    return out;
+}
+
 } // namespace
+
+std::optional<std::string> describeFailedTurn(const providers::FailedTurnFacts& facts, std::string_view errorCode)
+{
+    const auto& diagnostic = facts.diagnostic;
+    if (!diagnostic.available) return std::nullopt;
+    std::string line = "turn " + std::to_string(diagnostic.turnIndex)
+        + (diagnostic.afterToolResult ? " (after tool result)" : " (first reply)") + " failed: " + boundedReportToken(errorCode, 48);
+    if (diagnostic.violation != providers::ToolArgumentViolationKind::None) {
+        line += "; tool=" + boundedReportToken(diagnostic.toolName, 48);
+        line += std::string("; violation=") + providers::toolArgumentViolationName(diagnostic.violation);
+        line += "; field=" + boundedReportToken(diagnostic.fieldPath, providers::kToolArgumentViolationPathMaxBytes + 3);
+    }
+    return line;
+}
 
 FailedTurnSettlement settleFailedProviderTurn(
     const providers::FailedTurnFacts& facts,

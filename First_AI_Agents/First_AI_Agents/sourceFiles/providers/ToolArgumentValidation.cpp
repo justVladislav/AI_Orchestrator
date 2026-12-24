@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -564,16 +565,96 @@ std::uint64_t codePointCount(const std::string& text)
     return count;
 }
 
-bool matches(const Schema& schema, const Value& value);
+// R1-B: the first violation of one matching run. The path is kept ONLY when a caller asked for the detail (out != nullptr); the verdict never
+// depends on it. Every segment comes from the schema (a declared property name), never from the model's data.
+struct Probe {
+    ToolArgumentViolation* out {nullptr};
+    std::string path {"$"};
+    bool recorded {false};
+    bool pathTruncated {false};
+};
 
-bool matchesObject(const Schema& schema, const Value& value)
+std::string safeSegment(std::string_view name)
+{
+    std::string segment;
+    segment.reserve(name.size());
+    for (const char ch : name) {
+        const bool plain = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.'
+            || ch == ':' || ch == '-';
+        segment.push_back(plain ? ch : '?');
+    }
+    return segment;
+}
+
+// Appends one "/segment" for the lifetime of the scope and restores BOTH the path and the truncation flag afterwards (a long branch must not
+// leave its "..." marker on a later, short path). A schema name is reduced to the closed alphabet; the array marker "[]" is the grammar's own
+// token and is appended verbatim (`arrayMarker`). Nothing is built when no detail was requested.
+class PathScope {
+public:
+    PathScope(Probe& probe, std::string_view segment, bool arrayMarker = false)
+        : probe_(probe), restoreSize_(probe.path.size()), restoreTruncated_(probe.pathTruncated)
+    {
+        if (probe_.out == nullptr) return;
+        if (probe_.path.size() >= kToolArgumentViolationPathMaxBytes) {
+            probe_.pathTruncated = true;
+            return;
+        }
+        probe_.path.push_back('/');
+        if (arrayMarker) probe_.path.append(segment);
+        else probe_.path += safeSegment(segment);
+    }
+    ~PathScope()
+    {
+        probe_.path.resize(restoreSize_);
+        probe_.pathTruncated = restoreTruncated_;
+    }
+    PathScope(const PathScope&) = delete;
+    PathScope& operator=(const PathScope&) = delete;
+
+private:
+    Probe& probe_;
+    std::size_t restoreSize_;
+    bool restoreTruncated_;
+};
+
+// Records the FIRST violation and returns false so every call site stays `return reject(...)`. `extraSegment` is a schema-declared name
+// (a missing required property) appended to the current path for this one record.
+bool reject(Probe& probe, ToolArgumentViolationKind kind, std::string_view extraSegment = {})
+{
+    if (probe.recorded) return false;
+    probe.recorded = true;
+    if (probe.out == nullptr) return false;
+    std::string path = probe.path;
+    bool truncated = probe.pathTruncated;
+    if (!extraSegment.empty()) {
+        // A segment that does not fit is never silently dropped: a parent path that already fills the limit is marked like any cut path.
+        if (path.size() < kToolArgumentViolationPathMaxBytes) {
+            path.push_back('/');
+            path += safeSegment(extraSegment);
+        } else {
+            truncated = true;
+        }
+    }
+    if (path.size() > kToolArgumentViolationPathMaxBytes || truncated) {
+        path.resize(std::min(path.size(), kToolArgumentViolationPathMaxBytes));
+        path += "...";
+    }
+    probe.out->kind = kind;
+    probe.out->path = std::move(path);
+    return false;
+}
+
+bool matches(const Schema& schema, const Value& value, Probe& probe);
+
+bool matchesObject(const Schema& schema, const Value& value, Probe& probe)
 {
     for (const Member& member : value.members) {
         const auto property = schema.properties.find(std::string_view(member.key));
         if (property != schema.properties.end()) {
-            if (!matches(*property->second, member.value)) return false;
+            const PathScope scope(probe, property->first);
+            if (!matches(*property->second, member.value, probe)) return false;
         } else if (schema.noAdditionalProperties) {
-            return false;
+            return reject(probe, ToolArgumentViolationKind::UnexpectedProperty);   // the PARENT path; the key is the model's own text
         }
     }
     if (!schema.required.empty()) {
@@ -581,29 +662,30 @@ bool matchesObject(const Schema& schema, const Value& value)
         present.reserve(value.members.size());
         for (const Member& member : value.members) present.insert(std::string_view(member.key));
         for (const std::string_view name : schema.required) {
-            if (!present.contains(name)) return false;   // a missing key is not a present null
+            if (!present.contains(name)) return reject(probe, ToolArgumentViolationKind::MissingRequired, name);   // a missing key is not a present null
         }
     }
     return true;
 }
 
-bool matchesArray(const Schema& schema, const Value& value)
+bool matchesArray(const Schema& schema, const Value& value, Probe& probe)
 {
     const std::uint64_t size = value.items.size();
-    if (schema.minItems && size < *schema.minItems) return false;
-    if (schema.maxItems && size > *schema.maxItems) return false;
+    if (schema.minItems && size < *schema.minItems) return reject(probe, ToolArgumentViolationKind::ItemCount);
+    if (schema.maxItems && size > *schema.maxItems) return reject(probe, ToolArgumentViolationKind::ItemCount);
     if (schema.items) {
         for (const Value& item : value.items) {
-            if (!matches(*schema.items, item)) return false;
+            const PathScope scope(probe, "[]", true);
+            if (!matches(*schema.items, item, probe)) return false;
         }
     }
     return true;
 }
 
-bool matches(const Schema& schema, const Value& value)
+bool matches(const Schema& schema, const Value& value, Probe& probe)
 {
-    if (schema.hasType && (schema.typeMask & typeBitOfValue(value)) == 0U) return false;
-    if (schema.constValue != nullptr && !jsonEqual(*schema.constValue, value)) return false;
+    if (schema.hasType && (schema.typeMask & typeBitOfValue(value)) == 0U) return reject(probe, ToolArgumentViolationKind::WrongType);
+    if (schema.constValue != nullptr && !jsonEqual(*schema.constValue, value)) return reject(probe, ToolArgumentViolationKind::ConstMismatch);
     if (schema.hasEnum) {
         bool found = false;
         for (const Value* candidate : schema.enumValues) {
@@ -612,29 +694,30 @@ bool matches(const Schema& schema, const Value& value)
                 break;
             }
         }
-        if (!found) return false;
+        if (!found) return reject(probe, ToolArgumentViolationKind::EnumMismatch);
     }
     // The remaining constraints apply only to the value's actual type.
     switch (value.kind) {
-    case Kind::Object: return matchesObject(schema, value);
-    case Kind::Array: return matchesArray(schema, value);
+    case Kind::Object: return matchesObject(schema, value, probe);
+    case Kind::Array: return matchesArray(schema, value, probe);
     case Kind::String: {
         const std::uint64_t length = codePointCount(value.text);
-        if (schema.minLength && length < *schema.minLength) return false;
-        if (schema.maxLength && length > *schema.maxLength) return false;
+        if (schema.minLength && length < *schema.minLength) return reject(probe, ToolArgumentViolationKind::Length);
+        if (schema.maxLength && length > *schema.maxLength) return reject(probe, ToolArgumentViolationKind::Length);
         return true;
     }
     case Kind::Int:
     case Kind::UInt: {
         const Num number = *numberOf(value);
-        if (schema.minimum && compareNum(number, *schema.minimum) < 0) return false;
-        if (schema.maximum && compareNum(number, *schema.maximum) > 0) return false;
+        if (schema.minimum && compareNum(number, *schema.minimum) < 0) return reject(probe, ToolArgumentViolationKind::NumberRange);
+        if (schema.maximum && compareNum(number, *schema.maximum) > 0) return reject(probe, ToolArgumentViolationKind::NumberRange);
         return true;
     }
     case Kind::Float:
         // Conservative boundary: a floating-point literal (fraction, exponent, integer beyond 64 bits) never satisfies a node that sets a
         // numeric bound. It is neither compared nor rounded; a node without a bound and without a forbidding type/const/enum accepts it.
-        return !schema.minimum && !schema.maximum;
+        if (schema.minimum || schema.maximum) return reject(probe, ToolArgumentViolationKind::FloatRejected);
+        return true;
     default: break;
     }
     return true;
@@ -666,6 +749,13 @@ common::Result<void> checkToolArgumentSchema(std::string_view schemaJson)
 
 common::Result<void> validateToolArguments(std::string_view schemaJson, std::string_view argumentsJson)
 {
+    return validateToolArguments(schemaJson, argumentsJson, nullptr);
+}
+
+common::Result<void> validateToolArguments(
+    std::string_view schemaJson, std::string_view argumentsJson, ToolArgumentViolation* violation)
+{
+    if (violation != nullptr) *violation = {};
     Value schemaTree;
     Schema schema;
     auto prepared = prepareSchema(schemaJson, schemaTree, schema);
@@ -677,7 +767,9 @@ common::Result<void> validateToolArguments(std::string_view schemaJson, std::str
     case ParseStatus::Limit: return limitExceeded();
     case ParseStatus::Syntax: return argumentsInvalidJson();
     }
-    return matches(schema, arguments) ? common::Result<void>::ok() : argumentsMismatch();
+    Probe probe;
+    probe.out = violation;
+    return matches(schema, arguments, probe) ? common::Result<void>::ok() : argumentsMismatch();
 }
 
 } // namespace ai::providers

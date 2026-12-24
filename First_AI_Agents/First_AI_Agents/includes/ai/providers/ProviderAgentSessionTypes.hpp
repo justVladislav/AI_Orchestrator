@@ -23,6 +23,7 @@
 #include "ai/application/agents/AgentToolTypes.hpp"
 #include "ai/application/catalog/ProviderCatalogTypes.hpp"
 #include "ai/models/TokenUsage.hpp"
+#include "ai/providers/ToolArgumentValidation.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -93,12 +94,29 @@ enum class TurnDispatch {
     MaybeSent
 };
 
+// R1-B: WHERE and, for an argument-schema refusal, HOW a failed turn went wrong - safe to print in a report. available=false is the default
+// of every adapter that does not report it and means "no fact", never "the first turn". turnIndex is the zero-based turn that failed;
+// afterToolResult is true when that turn answered submitToolResults() (turnIndex > 0), false for the reply to beginSession(). toolName,
+// violation and fieldPath are set ONLY for agent_session.arguments_schema_mismatch: the tool name is the one DECLARED by this application
+// (looked up from its own registry, never the model's text) and the path is built from the application's own schema (see
+// ToolArgumentViolationKind). No argument, value, key chosen by the model, answer text or message of the server is ever stored here.
+struct FailedTurnDiagnostic {
+    bool available {false};
+    std::uint64_t turnIndex {0};
+    bool afterToolResult {false};
+    std::string toolName;
+    ToolArgumentViolationKind violation {ToolArgumentViolationKind::None};
+    std::string fieldPath;
+};
+
 // L4-h B1: the facts of ONE failed (or abandoned) turn, taken once through IProviderAgentSession::takeFailedTurnFacts(). Numbers and the
 // dispatch state only - never a payload, a key or a server message. reportedUsage is set only when the server's usage of THAT answer was
 // present and passed the strict check (an explicit 0/0 included); a malformed or missing usage is never turned into numbers.
 struct FailedTurnFacts {
     TurnDispatch dispatch {TurnDispatch::Unspecified};
     std::optional<models::TokenUsage> reportedUsage;
+    // R1-B (appended last: every older initialisation keeps its meaning).
+    FailedTurnDiagnostic diagnostic;
 };
 
 // D3-1: what the adapter KNOWS about the size of the ONE request body it prepared for a turn: the exact byte length of the body that was

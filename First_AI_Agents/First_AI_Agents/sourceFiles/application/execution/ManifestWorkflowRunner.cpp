@@ -271,8 +271,9 @@ std::string renderDeterministicSummary(
         if (warnings == outcome.taskDiagnosticWarnings.end()) continue;
         if (!warningsHeaderWritten) {
             out << "\n## Diagnostic warnings\n\n"
-                   "These notes concern the recording of the run, not its result: no task status, usage "
-                   "figure or verification verdict was changed because of them.\n\n";
+                   "These notes explain how the provider turns of a task went - why a turn failed and where, how large a "
+                   "request was, a turn record that could not be stored - not what the task produced: no task status, "
+                   "usage figure or verification verdict was changed because of them.\n\n";
             warningsHeaderWritten = true;
         }
         for (const auto& warning : warnings->second) out << "- " << task.id << ": " << warning << "\n";

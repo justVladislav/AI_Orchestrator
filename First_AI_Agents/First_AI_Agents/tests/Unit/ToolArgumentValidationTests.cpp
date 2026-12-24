@@ -914,11 +914,175 @@ void draftTests()
     rejects(rs, replaceOnce(assigned, R"J("assigneeMemberId":"worker-a")J", R"J("assigneeMemberId":null)J"), "draft roster: a null assignee");
 }
 
+// ---- R1-B: the safe reason of an argument-schema refusal -----------------------------------------------------------------------------------
+// Every expected kind and path is a LITERAL. The verdict (code) is the same with and without the detail; the detail is only the FIRST violation, a
+// path built from the schema's own names, and never contains a key or a value the model chose.
+
+using ViolationKind = providers::ToolArgumentViolationKind;
+
+void violationIs(const std::string& schema, const std::string& arguments, ViolationKind kind, const std::string& path, const std::string& what)
+{
+    providers::ToolArgumentViolation violation;
+    violation.kind = ViolationKind::Length;   // stale values that the call must clear
+    violation.path = "stale";
+    const auto detailed = validateToolArguments(schema, arguments, &violation);
+    check(codeOf(detailed) == kMismatch, what + " [verdict is a mismatch, got '" + codeOf(detailed) + "']");
+    check(violation.kind == kind, what + " [kind '" + providers::toolArgumentViolationName(violation.kind) + "']");
+    check(violation.path == path, what + " [path '" + violation.path + "']");
+    const auto plain = validateToolArguments(schema, arguments);
+    check(codeOf(plain) == codeOf(detailed) && messageOf(plain) == messageOf(detailed), what + " [same verdict without the detail]");
+    const auto nullDetail = validateToolArguments(schema, arguments, nullptr);
+    check(codeOf(nullDetail) == codeOf(detailed), what + " [a null detail pointer is accepted]");
+}
+
+void violationNone(const std::string& schema, const std::string& arguments, const std::string& code, const std::string& what)
+{
+    providers::ToolArgumentViolation violation;
+    violation.kind = ViolationKind::WrongType;
+    violation.path = "stale";
+    const auto result = validateToolArguments(schema, arguments, &violation);
+    check(codeOf(result) == code, what + " [expected '" + code + "', got '" + codeOf(result) + "']");
+    check(violation.kind == ViolationKind::None && violation.path.empty(), what + " [no violation is reported and stale values are cleared]");
+}
+
+void violationTests()
+{
+    const std::string schema =
+        R"J({"type":"object","properties":{"name":{"type":"string","minLength":2,"maxLength":4},"count":{"type":"integer","minimum":1,"maximum":3},)J"
+        R"J("mode":{"type":"string","enum":["a","b"]},"tag":{"const":"x"},"items":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"object",)J"
+        R"J("properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}},"required":["name"],"additionalProperties":false})J";
+
+    violationIs(schema, R"J({})J", ViolationKind::MissingRequired, "$/name", "violation: a missing required property names the property");
+    violationIs(schema, R"J({"name":5})J", ViolationKind::WrongType, "$/name", "violation: a wrong type");
+    violationIs(schema, R"J({"name":"a"})J", ViolationKind::Length, "$/name", "violation: a string that is too short");
+    violationIs(schema, R"J({"name":"abcde"})J", ViolationKind::Length, "$/name", "violation: a string that is too long");
+    violationIs(schema, R"J({"name":"ab","count":0})J", ViolationKind::NumberRange, "$/count", "violation: below the minimum");
+    violationIs(schema, R"J({"name":"ab","count":4})J", ViolationKind::NumberRange, "$/count", "violation: above the maximum");
+    violationIs(schema, R"J({"name":"ab","count":1.5})J", ViolationKind::WrongType, "$/count", "violation: a floating-point literal where only integers are allowed");
+    violationIs(schema, R"J({"name":"ab","mode":"c"})J", ViolationKind::EnumMismatch, "$/mode", "violation: a value outside the enum");
+    violationIs(schema, R"J({"name":"ab","tag":"y"})J", ViolationKind::ConstMismatch, "$/tag", "violation: a value that is not the const");
+    violationIs(schema, R"J({"name":"ab","items":[]})J", ViolationKind::ItemCount, "$/items", "violation: too few elements");
+    violationIs(schema, R"J({"name":"ab","items":[{"id":"a"},{"id":"b"},{"id":"c"}]})J", ViolationKind::ItemCount, "$/items", "violation: too many elements");
+    violationIs(schema, R"J({"name":"ab","items":[{"id":"a"},{}]})J", ViolationKind::MissingRequired, "$/items/[]/id", "violation: a required property inside an array element");
+    violationIs(schema, R"J({"name":"ab","items":[{"id":3}]})J", ViolationKind::WrongType, "$/items/[]/id", "violation: a wrong type inside an array element");
+    violationIs(schema, R"J([])J", ViolationKind::WrongType, "$", "violation: the root has the wrong type");
+    violationIs(R"J({"type":"object","properties":{"n":{"minimum":1}}})J", R"J({"n":1.5})J", ViolationKind::FloatRejected, "$/n",
+        "violation: a floating-point literal at a node that sets a bound");
+
+    // An unexpected property: the path is the PARENT object, and the key the model chose never appears in the detail.
+    {
+        providers::ToolArgumentViolation violation;
+        const auto result = validateToolArguments(schema, R"J({"name":"ab","zz_secret_key":1})J", &violation);
+        check(codeOf(result) == kMismatch, "violation: an unexpected property is a mismatch");
+        check(violation.kind == ViolationKind::UnexpectedProperty && violation.path == "$", "violation: an unexpected property reports the parent path '$'");
+        check(violation.path.find("zz_secret_key") == std::string::npos, "violation: the model's own key is not in the path");
+    }
+    violationIs(schema, R"J({"name":"ab","items":[{"id":"a","bad":true}]})J", ViolationKind::UnexpectedProperty, "$/items/[]",
+        "violation: an unexpected property inside an array element reports the element path");
+
+    // Only the FIRST violation is reported and the order is deterministic: members are checked in document order, then required.
+    violationIs(schema, R"J({"count":9,"name":5})J", ViolationKind::NumberRange, "$/count", "violation: the first member in document order wins");
+    violationIs(schema, R"J({"zz":1})J", ViolationKind::UnexpectedProperty, "$", "violation: an unexpected property is found before a missing required one");
+
+    // A path segment is reduced to a closed alphabet, so a schema name with odd characters cannot smuggle text into a report.
+    violationIs(R"J({"type":"object","properties":{"a b":{"type":"string"}}})J", R"J({"a b":1})J", ViolationKind::WrongType, "$/a?b",
+        "violation: a schema name outside the closed alphabet is reduced");
+
+    // A very deep path is cut and marked.
+    {
+        std::string deepSchema;
+        std::string deepArguments;
+        std::string closers;
+        for (int level = 0; level < 20; ++level) {
+            deepSchema += R"J({"type":"object","properties":{"abcdefghij":)J";
+            deepArguments += R"J({"abcdefghij":)J";
+            closers += "}}";
+        }
+        deepSchema += R"J({"type":"string"})J" + closers;
+        deepArguments += "1" + std::string(20, '}');
+        providers::ToolArgumentViolation violation;
+        const auto result = validateToolArguments(deepSchema, deepArguments, &violation);
+        check(codeOf(result) == kMismatch && violation.kind == ViolationKind::WrongType, "violation: a deep wrong type is still a mismatch");
+        check(violation.path.size() == providers::kToolArgumentViolationPathMaxBytes + 3
+                && violation.path.compare(violation.path.size() - 3, 3, "...") == 0 && violation.path.rfind("$/abcdefghij", 0) == 0,
+            "violation: a deep path is cut at the limit and marked '...' (size " + std::to_string(violation.path.size()) + ")");
+    }
+
+    // Boundary: a parent path of EXACTLY the limit (120 bytes: "$" + ten "/abcdefghij" + "/abcdefgh") plus a missing required property. The
+    // property name does not fit and must not vanish silently: the path is the 120 bytes and the "..." marker.
+    {
+        std::string open;
+        std::string closers;
+        std::string valueOpen;
+        for (int level = 0; level < 10; ++level) {
+            open += R"J({"type":"object","properties":{"abcdefghij":)J";
+            valueOpen += R"J({"abcdefghij":)J";
+            closers += "}}";
+        }
+        open += R"J({"type":"object","properties":{"abcdefgh":)J";
+        valueOpen += R"J({"abcdefgh":)J";
+        closers += "}}";
+        const std::string innermost = R"J({"type":"object","required":["req"]})J";
+        providers::ToolArgumentViolation violation;
+        const auto result = validateToolArguments(open + innermost + closers, valueOpen + "{}" + std::string(11, '}'), &violation);
+        check(codeOf(result) == kMismatch && violation.kind == ViolationKind::MissingRequired, "violation: a missing property under a full-length parent path is a mismatch");
+        check(violation.path.size() == providers::kToolArgumentViolationPathMaxBytes + 3 && violation.path.compare(violation.path.size() - 3, 3, "...") == 0
+                && violation.path.rfind("$/abcdefghij", 0) == 0 && violation.path.find("req") == std::string::npos,
+            "violation: a name that does not fit is replaced by '...' (path '" + violation.path + "')");
+    }
+
+    // The truncation marker belongs to the branch that was cut: a deep branch that MATCHES must not leave "..." (or a long path) on a later,
+    // short violation in a sibling branch. The deep property comes first in document order and is valid; the sibling "z" is the violation.
+    {
+        std::string deepOpen;
+        std::string deepValue;
+        std::string closers;
+        for (int level = 0; level < 20; ++level) {
+            deepOpen += R"J({"type":"object","properties":{"abcdefghij":)J";
+            deepValue += R"J({"abcdefghij":)J";
+            closers += "}}";
+        }
+        const std::string siblingSchema = R"J({"type":"object","properties":{"deep":)J" + deepOpen + R"J({"type":"string"})J" + closers
+            + R"J(,"z":{"type":"string"}}})J";
+        const std::string siblingArguments = R"J({"deep":)J" + deepValue + R"J("x")J" + std::string(20, '}') + R"J(,"z":1})J";
+        violationIs(siblingSchema, siblingArguments, ViolationKind::WrongType, "$/z", "violation: a long matching branch leaves no marker on a short sibling path");
+    }
+
+    // Only a real mismatch carries a violation: every other outcome leaves None and clears stale values.
+    violationNone(schema, R"J({"name":"ab"})J", "", "violation: a match reports none");
+    violationNone(schema, R"J({"name":)J", kBadJson, "violation: invalid arguments JSON reports none");
+    violationNone(R"J({"type":"object","properties":{"x":{"pattern":"a"}}})J", "{}", kUnsupported, "violation: an unsupported schema reports none");
+    violationNone("not json", "{}", kInvalid, "violation: an invalid schema reports none");
+
+    // The real product tool: a missing field of the action-required submission is named by the application's own schema.
+    {
+        const auto actionRequired = application::submitVerificationActionRequiredToolDefinition();
+        const std::string payload = R"J({"schemaVersion":"verification-action-required.v1","summary":"s","reason":"r","recommendedNextStep":"n"})J";
+        violationIs(actionRequired.inputSchemaJson, replaceOnce(payload, R"J("reason":"r",)J", ""), ViolationKind::MissingRequired, "$/reason",
+            "violation: the real action-required tool names the missing field");
+        violationIs(actionRequired.inputSchemaJson, replaceOnce(payload, "verification-action-required.v1", "verification-action-required.v9"),
+            ViolationKind::ConstMismatch, "$/schemaVersion", "violation: the real action-required tool names the version field");
+    }
+
+    // The stable tokens of the closed set.
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::None)) == "none", "name: none");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::WrongType)) == "wrong_type", "name: wrong_type");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::ConstMismatch)) == "const_mismatch", "name: const_mismatch");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::EnumMismatch)) == "enum_mismatch", "name: enum_mismatch");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::UnexpectedProperty)) == "unexpected_property", "name: unexpected_property");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::MissingRequired)) == "missing_required", "name: missing_required");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::ItemCount)) == "item_count", "name: item_count");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::Length)) == "length", "name: length");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::NumberRange)) == "number_range", "name: number_range");
+    check(std::string(providers::toolArgumentViolationName(ViolationKind::FloatRejected)) == "float_rejected", "name: float_rejected");
+}
+
 } // namespace
 
 int main()
 {
     try {
+        violationTests();
         objectTests();
         arrayTests();
         typeAndEnumTests();

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace ai::application {
 
@@ -49,6 +50,14 @@ struct FailedTurnSettlement {
     std::uint64_t longContextThresholdInputTokens,
     std::uint64_t& localUnrecordedTurns,
     ProviderSessionBudgetGuard* guard);
+
+/// R1-B: ONE bounded, content-free report line for a failed turn, built from the adapter's own FailedTurnDiagnostic and the failure's closed
+/// error code - the same text for the Planner and for a Worker, so one and the same refusal reads identically in both reports. Shape:
+///   "turn 1 (after tool result) failed: <code>[; tool=<declared tool>; violation=<kind>; field=<schema path>]"
+/// The bracketed part exists only for agent_session.arguments_schema_mismatch. The text never contains an argument, a value, a key chosen by
+/// the model, an answer text or a server message; every part is reduced to [A-Za-z0-9_.:$/\[\]-] and bounded. nullopt when the adapter
+/// reported no diagnostic (the cloud adapters, old doubles): then nothing is invented.
+[[nodiscard]] std::optional<std::string> describeFailedTurn(const providers::FailedTurnFacts& facts, std::string_view errorCode);
 
 /// The audit row of a refused answer whose usage was reported: finish reason "refused", no calls, no text, no payload. nullopt when the
 /// two counts do not fit the audit row's int fields (the caller then notes a lost turn record; the usage is already counted, never zeroed).

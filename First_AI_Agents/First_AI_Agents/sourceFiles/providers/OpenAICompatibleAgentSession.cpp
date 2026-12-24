@@ -85,8 +85,14 @@ TurnResult statusFailure(int status)
 // ValidateInApplication, whole batch or nothing: the EXACT argument text of every call is checked against the schema of its own tool
 // definition (the original one, never a copy that was edited). The first refusal carries its closed L4-c code. A call whose tool cannot
 // be found is not skipped: the correlation is uncertain, so the answer fails closed.
+//
+// R1-B: on an argument-schema mismatch `diagnostic` (may be null) receives the DECLARED name of the offending tool (taken from `tools`, the
+// application's own definition that the call matched exactly - never the model's text) and the violation kind and schema path. Any other
+// refusal leaves it untouched.
 common::Result<void> validateBatchArguments(
-    const std::vector<application::AgentToolDefinition>& tools, const std::vector<application::AgentToolCall>& calls)
+    const std::vector<application::AgentToolDefinition>& tools,
+    const std::vector<application::AgentToolCall>& calls,
+    FailedTurnDiagnostic* diagnostic)
 {
     for (const auto& call : calls) {
         const auto tool = std::find_if(tools.begin(), tools.end(),
@@ -94,7 +100,15 @@ common::Result<void> validateBatchArguments(
         if (tool == tools.end()) {
             return common::Result<void>::failure({"provider.invalid_response", "The server response is not a usable assistant turn"});
         }
-        if (const auto checked = validateToolArguments(tool->inputSchemaJson, call.argumentsJson); !checked.success()) return checked;
+        ToolArgumentViolation violation;
+        if (const auto checked = validateToolArguments(tool->inputSchemaJson, call.argumentsJson, &violation); !checked.success()) {
+            if (diagnostic != nullptr && violation.kind != ToolArgumentViolationKind::None) {
+                diagnostic->toolName = tool->name;
+                diagnostic->violation = violation.kind;
+                diagnostic->fieldPath = std::move(violation.path);
+            }
+            return checked;
+        }
     }
     return common::Result<void>::ok();
 }
@@ -340,7 +354,13 @@ TurnResult OpenAICompatibleAgentSession::runTurn(
 
     // ---- the ONE send: from here on every failure ends the session; nothing is repeated or repaired ---------------------------------------
     // L4-h B1: from here the request MAY have left the process; only a refusal by the loopback-only policy proves that it did not.
-    facts_ = FailedTurnFacts {TurnDispatch::MaybeSent, std::nullopt};
+    facts_ = FailedTurnFacts {TurnDispatch::MaybeSent, std::nullopt, {}};
+    // R1-B: which turn this is, known as soon as the send is attempted. A failure of the very first reply and a failure of a turn that
+    // answered a tool result look different in a report, and that difference is the one that tells a model that cannot start from a
+    // model that cannot continue.
+    facts_.diagnostic.available = true;
+    facts_.diagnostic.turnIndex = static_cast<std::uint64_t>(turnIndex_);
+    facts_.diagnostic.afterToolResult = turnIndex_ > 0;
     http::HttpResponse response;
     try {
         response = transport_->send(request);
@@ -406,7 +426,7 @@ TurnResult OpenAICompatibleAgentSession::runTurn(
     // answer (no call is published, nothing is committed, nothing is repaired or re-sent). It has priority over a late stop, like every
     // other defect of the answer; the usage of the refused turn is carried by takeFailedTurnFacts() (L4-h B1), never by a result.
     if (schemaPolicy_ == CompatibleToolSchemaPolicy::ValidateInApplication && turn.finishReason == ProviderAgentFinishReason::ToolUse) {
-        if (const auto checked = validateBatchArguments(tools_, turn.toolCalls); !checked.success()) {
+        if (const auto checked = validateBatchArguments(tools_, turn.toolCalls, &facts_.diagnostic); !checked.success()) {
             state_ = State::Terminal;
             return TurnResult::failure(*checked.error());
         }

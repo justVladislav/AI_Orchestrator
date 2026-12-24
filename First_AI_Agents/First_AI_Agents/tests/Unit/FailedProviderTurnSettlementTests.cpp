@@ -344,11 +344,54 @@ void testTheGuardOperationsDirectly()
     check(slotIsFree(guard), "both slots are free again");
 }
 
+// R1-B: the ONE report line of a failed turn (describeFailedTurn), shared by the Planner and the Worker report. Every expected text is a literal.
+void testTheFailedTurnLine()
+{
+    using providers::ToolArgumentViolationKind;
+    check(!describeFailedTurn(facts(providers::TurnDispatch::MaybeSent), "provider.timeout").has_value(),
+        "an adapter that reports no diagnostic gives no line (nothing is invented)");
+
+    auto first = facts(providers::TurnDispatch::MaybeSent);
+    first.diagnostic.available = true;
+    first.diagnostic.turnIndex = 0;
+    check(describeFailedTurn(first, "agent_session.tool_policy_violation") == std::optional<std::string>("turn 0 (first reply) failed: agent_session.tool_policy_violation"),
+        "the first reply: the turn and the code only, no tool and no violation");
+
+    auto later = first;
+    later.diagnostic.turnIndex = 7;
+    later.diagnostic.afterToolResult = true;
+    check(describeFailedTurn(later, "provider.timeout") == std::optional<std::string>("turn 7 (after tool result) failed: provider.timeout"),
+        "a later turn is marked as after a tool result");
+
+    auto mismatch = later;
+    mismatch.diagnostic.turnIndex = 1;
+    mismatch.diagnostic.toolName = "submit_execution_manifest_draft";
+    mismatch.diagnostic.violation = ToolArgumentViolationKind::MissingRequired;
+    mismatch.diagnostic.fieldPath = "$/workTasks/[]/id";
+    check(describeFailedTurn(mismatch, "agent_session.arguments_schema_mismatch")
+              == std::optional<std::string>("turn 1 (after tool result) failed: agent_session.arguments_schema_mismatch; tool=submit_execution_manifest_draft; "
+                                            "violation=missing_required; field=$/workTasks/[]/id"),
+        "an argument-schema refusal names the tool, the violation kind and the schema path");
+
+    // Whatever reaches the line is reduced to the closed alphabet and bounded: a defensive layer under the adapter.
+    auto hostile = mismatch;
+    hostile.diagnostic.toolName = "bad tool\nname with spaces and a very very very very very long tail that must be cut";
+    hostile.diagnostic.fieldPath = "$/a b;x=y";
+    const auto line = describeFailedTurn(hostile, "code with spaces");
+    check(line.has_value() && line->find('\n') == std::string::npos && line->find("code with") == std::string::npos
+              && line->find("tool=bad?tool?name?with?spaces?and?a?very?very?very?very?long?tail?that?must?be?cut") == std::string::npos
+              && line->find("tool=bad?tool?name?with") != std::string::npos && line->find("...") != std::string::npos
+              && line->find("field=$/a?b?x?y") != std::string::npos && line->find("failed: code?with?spaces") != std::string::npos,
+        "text outside the closed alphabet becomes '?', a long tool name is cut and marked");
+    check(line.has_value() && line->size() < 300, "the whole line stays well below the 320-byte report bound");
+}
+
 } // namespace
 
 int main()
 {
     try {
+        testTheFailedTurnLine();
         testKnownUsageIsCountedOnceInTheLocalAggregateAndOnceInTheGuard();
         testAReportedZeroIsAKnownZeroNotAGap();
         testAReportedZeroWithMalformedCacheFieldsIsInvalid();

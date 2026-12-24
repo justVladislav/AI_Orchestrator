@@ -1300,6 +1300,10 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
     // D3-1: informational request-size lines of this call (primary and repair sessions together), appended to diagnosticWarnings after the
     // lost-record line below. A session has its own accumulator; a repair session starts a fresh one.
     std::vector<std::string> requestSizeWarnings;
+    // R1-B: one content-free line per failed provider turn of this call (which turn, the closed code and, for an argument-schema refusal, the
+    // tool, the violation kind and the schema path - see describeFailedTurn). Report-only, appended to diagnosticWarnings BEFORE the
+    // request-size lines; it never touches errorCode, errorMessage, usage, status or any gate.
+    std::vector<std::string> failedTurnWarnings;
     AgentRequestSizeAdvisor requestSizeAdvisor;
     auto result = [&]() -> AgentToolTurnLoopOutcome {
     AgentToolTurnLoopOutcome outcome;
@@ -1564,8 +1568,12 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
     // real begin/submit failure, never for a refused admission (that owns no slot). The adapter's facts are consumed even without a guard.
     // A known usage of a refused answer is counted here (local aggregate and shared guard) and audited as a "refused" turn; an unknown one
     // becomes a gap. A new persistence/overflow failure of the guard is returned and replaces the session's own failure code.
-    const auto settleFailedTurn = [&](providers::IProviderAgentSession& session) -> std::optional<common::Error> {
+    const auto settleFailedTurn = [&](providers::IProviderAgentSession& session, const common::Error& failure)
+        -> std::optional<common::Error> {
         const auto facts = session.takeFailedTurnFacts();
+        if (failedTurnWarnings.size() < 8) {
+            if (auto line = describeFailedTurn(facts, failure.code)) failedTurnWarnings.push_back(std::move(*line));
+        }
         const auto settled = settleFailedProviderTurn(
             facts, totalUsage, request.longContextThresholdInputTokens, unrecordedUsageTurns, request.providerBudgetGuard.get());
         if (settled.countedUsage.has_value()) {
@@ -1624,7 +1632,7 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
         auto response = session.beginSession(*toSend, stopToken);
         observeRequestSize(session);
         if (!response.success()) {
-            if (const auto budgetError = settleFailedTurn(session)) {
+            if (const auto budgetError = settleFailedTurn(session, *response.error())) {
                 return common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
             }
         }
@@ -1648,7 +1656,7 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
         auto response = session.submitToolResults(std::move(results), stopToken, std::move(policy));
         observeRequestSize(session);
         if (!response.success()) {
-            if (const auto budgetError = settleFailedTurn(session)) {
+            if (const auto budgetError = settleFailedTurn(session, *response.error())) {
                 return common::Result<providers::ProviderAgentTurnResponse>::failure(*budgetError);
             }
         }
@@ -2928,6 +2936,8 @@ AgentToolTurnLoopOutcome AgentToolTurnLoopRunner::run(
             result.errorMessage += "[" + lostTurnRecords + "]";
         }
     }
+    // R1-B: the failed-turn lines come right after the lost-record line and before the request-size lines; errorMessage is left alone.
+    for (auto& line : failedTurnWarnings) result.diagnosticWarnings.push_back(std::move(line));
     // D3-1: the request-size lines come AFTER the lost-record line and never touch errorMessage, status, usage or any gate.
     for (auto& line : requestSizeWarnings) result.diagnosticWarnings.push_back(std::move(line));
     return result;
