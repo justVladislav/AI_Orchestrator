@@ -205,6 +205,8 @@ set(APPLICATION_SOURCES
     sourceFiles/application/verification/ManifestMandatoryVerificationPolicy.cpp
     sourceFiles/application/execution/ManifestRouting.cpp
     sourceFiles/application/execution/TaskRouteResolver.cpp
+    sourceFiles/application/execution/ExecutionOutputLimits.cpp
+    sourceFiles/application/providers/RoleLoopProbeScenario.cpp
     sourceFiles/application/execution/LegacyRosterAdapter.cpp
     sourceFiles/application/execution/LegacyConversionRecord.cpp
     sourceFiles/application/execution/ManifestMemberUsage.cpp
@@ -1671,6 +1673,19 @@ if(AI_ORCHESTRATOR_BUILD_REAL_AGENT_SESSIONS)
     ai_orchestrator_configure_target(ToolArgumentValidation_tests)
     add_test(NAME ToolArgumentValidation_tests COMMAND ToolArgumentValidation_tests)
     set_tests_properties(ToolArgumentValidation_tests PROPERTIES TIMEOUT 120)
+
+    # R1-B/C 3a: the pure role-loop scenario (synthetic read -> result under the same call id -> the role's real terminal tool) and the shared
+    # output-limit formulas. The validator is compiled in directly like the target above so the REAL Planner and Worker schemas can check the
+    # literal final arguments; no session, no HTTP, no catalog, no Run, no file system, no SQLite, no threads.
+    add_executable(RoleLoopProbeScenario_tests
+        sourceFiles/providers/ToolArgumentValidation.cpp
+        tests/Unit/RoleLoopProbeScenarioTests.cpp
+    )
+    target_compile_features(RoleLoopProbeScenario_tests PRIVATE cxx_std_20)
+    target_link_libraries(RoleLoopProbeScenario_tests PRIVATE AIOrchestrator::Runtime AIOrchestrator::Application)
+    ai_orchestrator_configure_target(RoleLoopProbeScenario_tests)
+    add_test(NAME RoleLoopProbeScenario_tests COMMAND RoleLoopProbeScenario_tests)
+    set_tests_properties(RoleLoopProbeScenario_tests PROPERTIES TIMEOUT 120)
 
     # D3-1: the pure request-size advisory (byte-count estimator, the Unknown/WindowUnknown/Within/Near/Exceeds states, the report line and
     # the per-session accumulator) over literal numbers. Plain C++20: no session, HTTP, Qt, SQLite or temporary file.

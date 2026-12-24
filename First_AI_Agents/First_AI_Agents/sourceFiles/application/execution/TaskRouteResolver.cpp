@@ -2,6 +2,7 @@
 
 #include "ai/application/agents/AgentToolTurnLoopRunner.hpp"
 #include "ai/application/catalog/AgentToolAdmission.hpp"
+#include "ai/application/execution/ExecutionOutputLimits.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -22,10 +23,8 @@ std::uint64_t outputCeilingFor(const Model& model, std::uint64_t runMaxOutputTok
 {
     // The same formula ManifestWorkflowRunner has applied since the max_output_tokens
     // incident (Run 38f03ba5): never below the worker floor, still capped by the Run.
-    const std::uint64_t modelCeiling = model.maxOutputTokens > 0
-        ? model.maxOutputTokens : kAgentToolTurnLoopMaxOutputTokens;
-    return std::min<std::uint64_t>(
-        std::max<std::uint64_t>(modelCeiling, kWorkerProposeMinOutputTokens), runMaxOutputTokens);
+    // Both places now share workerOutputCeiling (ExecutionOutputLimits.hpp).
+    return workerOutputCeiling(model.maxOutputTokens, runMaxOutputTokens);
 }
 
 // Why a routing member's frozen provider/model cannot serve a Run NOW, or nullopt when both can.

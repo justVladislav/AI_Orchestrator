@@ -6,6 +6,7 @@
 #include "ai/application/execution/ExecutionManifestDraftTypes.hpp"
 #include "ai/application/execution/ExecutionManifestExecutionCapacity.hpp"
 #include "ai/application/execution/ExecutionManifestPlannerTurnBudget.hpp"
+#include "ai/application/execution/ExecutionOutputLimits.hpp"
 #include "ai/application/IdGenerator.hpp"
 #include "ai/application/agents/ModelExecutionService.hpp"
 #include "ai/application/verification/ManifestMandatoryVerificationPolicy.hpp"
@@ -1189,12 +1190,8 @@ WorkflowResult ManifestWorkflowRunner::run(
     // trusted inputs; neither is provider-authored.
     plannerRequest.trustedRouting = routingContext.routing;
     plannerRequest.rosterCatalog = routingContext.rosterCatalog;
-    plannerRequest.sessionRequest.maxOutputTokens = model.maxOutputTokens > 0
-        ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
-              {model.maxOutputTokens,
-               context.run.providerBudget.maxOutputTokens,
-               static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())}))
-        : kAgentToolTurnLoopMaxOutputTokens;
+    plannerRequest.sessionRequest.maxOutputTokens = plannerSessionOutputCeiling(
+        model.maxOutputTokens, context.run.providerBudget.maxOutputTokens);
     plannerRequest.sessionRequest.turnTimeout = assignment.timeout.count() > 0
         ? assignment.timeout : kAgentToolTurnLoopDefaultTurnTimeout;
     plannerRequest.sessionRequest.maxTurns = static_cast<std::size_t>(std::min<std::uint64_t>(
@@ -1799,13 +1796,8 @@ WorkflowResult ManifestWorkflowRunner::run(
             executionStage.id, 1.0, message));
         return {false, RunStatus::Failed, message, totalUsage};
     }
-    executionRequest.maxOutputTokens = std::min<std::uint64_t>(
-        std::max<std::uint64_t>(
-            model.maxOutputTokens > 0
-                ? model.maxOutputTokens
-                : kAgentToolTurnLoopMaxOutputTokens,
-            kWorkerProposeMinOutputTokens),
-        context.run.providerBudget.maxOutputTokens);
+    executionRequest.maxOutputTokens = workerOutputCeiling(
+        model.maxOutputTokens, context.run.providerBudget.maxOutputTokens);
     executionRequest.providerBudgetGuard = providerBudgetGuard;
     executionRequest.workspaceRoot = workspaceRoot;
     executionRequest.inspectPolicy = inspectPolicy;
