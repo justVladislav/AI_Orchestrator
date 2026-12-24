@@ -864,6 +864,50 @@ void testByteExactReadAndTheOnlyWayToClearAMalformedValue()
     }
 }
 
+// R1-B/C 3b regression: a damaged admission makes the WHOLE model unreadable (findById answers persistence.invalid_data), yet the owner is
+// still named by the narrow read, so the revoke can open the owner's model gate and clear the value. Only the model gate of that owner moves.
+void testRevokeClearsADamagedAdmissionThroughTheOwnerReadAndMovesOnlyTheModelGate()
+{
+    Store store;
+    // a second owner with a model: none of its gates may move
+    const app::ProviderId other = must(store.service->createProvider({"Other", "local", "http://127.0.0.1:11435/v1", true, std::nullopt}), "second provider");
+    app::CreateModelRequest otherRequest;
+    otherRequest.providerId = other;
+    otherRequest.apiModelId = "other-model";
+    must(store.service->createModel(otherRequest), "second model");
+
+    mustVoid(store.service->setModelAgentToolAdmission(store.modelId, true), "grant");
+    {   // damaged by something else: a BLOB where the column's CHECK wants TEXT (the checks are switched off for this connection only)
+        Raw raw(store.temp.database);
+        require(raw.exec("PRAGMA ignore_check_constraints=ON;").empty(), "checks off for the corrupting connection");
+        std::string message;
+        require(raw.bindAdmission(store.modelId, "damaged", true, message) == SQLITE_DONE, "plant the damaged value: " + message);
+        int type = 0;
+        require(raw.storedAdmission(store.modelId, type).has_value() && type == SQLITE_BLOB, "the stored value is a BLOB now");
+    }
+    require(codeOf(store.models->findById(store.modelId)) == "persistence.invalid_data", "the full read of the damaged model fails");
+    const auto owner = must(store.models->findOwnerProviderId(store.modelId), "the narrow owner read");
+    require(owner.has_value() && *owner == store.providerId, "...yet the owner is named");
+    require(!must(store.models->findOwnerProviderId("no-such-model"), "owner of an unknown model").has_value(), "an unknown model has no owner");
+
+    const app::GateState modelBefore = store.service->modelConfigGate().read(store.providerId);
+    const app::GateState providerBefore = store.service->configGate().read(store.providerId);
+    const app::GateState otherModelBefore = store.service->modelConfigGate().read(other);
+    const app::GateState otherProviderBefore = store.service->configGate().read(other);
+
+    mustVoid(store.service->setModelAgentToolAdmission(store.modelId, false), "revoke the damaged admission");
+
+    require(store.service->modelConfigGate().read(store.providerId) == (app::GateState {modelBefore.epoch + 2, 0}),
+        "only the model gate of the owner moved, by exactly one scope");
+    require(store.service->configGate().read(store.providerId) == providerBefore, "the provider gate of the owner did not move");
+    require(store.service->modelConfigGate().read(other) == otherModelBefore, "the model gate of another owner did not move");
+    require(store.service->configGate().read(other) == otherProviderBefore, "the provider gate of another owner did not move");
+    require(store.rawAdmission().empty(), "the stored value is empty TEXT again");
+    const app::Model read = store.stored();
+    require(read.agentToolAdmission.empty() && read.apiModelId == "qwen3:8b" && store.state() == app::AgentToolAdmissionState::NotAdmitted,
+        "the full read passes again and nothing else changed");
+}
+
 // ---- runner -----------------------------------------------------------------------------------------------------------------------
 
 int failures = 0;
@@ -892,6 +936,7 @@ int main()
     run("grant/revoke through the service, column ownership", testGrantAndRevokeThroughTheServiceAndTheColumnOwnership);
     run("interleavings on the real repository", testInterleavingsOnTheRealRepository);
     run("byte-exact read and clearing a malformed value", testByteExactReadAndTheOnlyWayToClearAMalformedValue);
+    run("revoke repairs a damaged admission through the owner read, only the model gate moves", testRevokeClearsADamagedAdmissionThroughTheOwnerReadAndMovesOnlyTheModelGate);
     if (cleanupFailures != 0) {
         std::cerr << cleanupFailures << " temporary folder(s) could not be removed\n";
         return 3;

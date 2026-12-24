@@ -38,6 +38,19 @@ public:
     [[nodiscard]] virtual common::Result<std::vector<Model>> listAll(
         const std::optional<ProviderId>& providerId = std::nullopt) const = 0;
 
+    // R1-B/C 3b: the owner (providerId) of one model, read WITHOUT interpreting the rest of the row, so a row whose other columns are
+    // damaged (an unreadable admission, an unknown price spelling) still names its owner. This is how the two recovery commands - revoke
+    // of an admission and Unspecified of a price declaration - learn which model gate to open before they repair the row. nullopt = no
+    // such model. Not pure virtual: the default reads the full model (a repository without a narrower read, a test double, keeps the
+    // behaviour of findById, including its failures). A storage implementation overrides it with a read of the owner column only.
+    [[nodiscard]] virtual common::Result<std::optional<ProviderId>> findOwnerProviderId(const ModelId& id) const
+    {
+        const auto found = findById(id);
+        if (!found.success()) return common::Result<std::optional<ProviderId>>::failure(*found.error());
+        if (!found.value().has_value()) return common::Result<std::optional<ProviderId>>::ok(std::nullopt);
+        return common::Result<std::optional<ProviderId>>::ok(found.value()->providerId);
+    }
+
     // Atomically unsets any previous default model for providerId (if one
     // exists) and sets modelId as the new default, or leaves both untouched
     // on failure (e.g. modelId does not belong to providerId). Implementations

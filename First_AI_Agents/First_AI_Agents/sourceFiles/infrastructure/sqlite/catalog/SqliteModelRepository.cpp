@@ -419,6 +419,25 @@ common::Result<std::optional<Model>> SqliteModelRepository::findById(const appli
     return common::Result<std::optional<Model>>::ok(model.value());
 }
 
+common::Result<std::optional<application::ProviderId>> SqliteModelRepository::findOwnerProviderId(
+    const application::ModelId& id) const
+{
+    using Out = common::Result<std::optional<application::ProviderId>>;
+    std::lock_guard lock(database_->impl_->mutex);
+    sqlite3* handle = database_->impl_->handle;
+    Statement statement;
+    const auto prepared = prepare(handle, "SELECT provider_id FROM models WHERE id=?;", statement);
+    if (!prepared.success()) return Out::failure(*prepared.error());
+    const auto bound = bindText(handle, statement.get(), 1, id);
+    if (!bound.success()) return Out::failure(*bound.error());
+    const int step = sqlite3_step(statement.get());
+    if (step == SQLITE_DONE) return Out::ok(std::nullopt);
+    if (step != SQLITE_ROW) {
+        return Out::failure(databaseError(handle, "persistence.read_failed", "Could not read the owner of a model"));
+    }
+    return Out::ok(std::optional<application::ProviderId>(columnText(statement.get(), 0)));
+}
+
 common::Result<std::vector<Model>> SqliteModelRepository::listAll(
     const std::optional<application::ProviderId>& providerId) const
 {

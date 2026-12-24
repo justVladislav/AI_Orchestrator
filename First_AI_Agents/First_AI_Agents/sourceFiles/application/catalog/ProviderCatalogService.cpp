@@ -82,6 +82,18 @@ std::optional<common::Error> ProviderCatalogService::openMutationScope(
     return std::nullopt;
 }
 
+std::optional<common::Error> ProviderCatalogService::openModelMutationScope(
+    std::optional<MutationScope>& scope, const ProviderId& ownerProviderId)
+{
+    try {
+        scope.emplace(modelConfigGate_, ownerProviderId);
+    } catch (const std::overflow_error&) {
+        // Only the construction is guarded: the gate refused to open (range exhausted), nothing was changed.
+        return error("model.config_gate_exhausted", "Model records cannot be changed right now");
+    }
+    return std::nullopt;
+}
+
 common::Result<std::vector<Provider>> ProviderCatalogService::listProviders() const
 {
     return providers_.listAll();
@@ -306,6 +318,11 @@ common::Result<ModelId> ProviderCatalogService::createModel(CreateModelRequest r
     model.createdAt = std::chrono::system_clock::now();
     model.updatedAt = model.createdAt;
 
+    // Every check and the owner lookup are done: the scope covers exactly the write attempt.
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openModelMutationScope(scope, model.providerId)) {
+        return common::Result<ModelId>::failure(*exhausted);
+    }
     const auto inserted = models_.insert(std::move(model));
     if (!inserted.success()) {
         return common::Result<ModelId>::failure(*inserted.error());
@@ -370,6 +387,10 @@ common::Result<void> ProviderCatalogService::updateModel(UpdateModelRequest requ
     }
     model.updatedAt = std::chrono::system_clock::now();
 
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openModelMutationScope(scope, model.providerId)) {
+        return common::Result<void>::failure(*exhausted);
+    }
     const auto updated = models_.update(std::move(model));
     if (!updated.success()) {
         return common::Result<void>::failure(*updated.error());
@@ -396,6 +417,10 @@ common::Result<void> ProviderCatalogService::setModelEnabled(const ModelId& id, 
     model.enabled = enabled;
     model.updatedAt = std::chrono::system_clock::now();
 
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openModelMutationScope(scope, model.providerId)) {
+        return common::Result<void>::failure(*exhausted);
+    }
     const auto updated = models_.update(std::move(model));
     if (!updated.success()) {
         return common::Result<void>::failure(*updated.error());
@@ -406,7 +431,20 @@ common::Result<void> ProviderCatalogService::setModelEnabled(const ModelId& id, 
 common::Result<void> ProviderCatalogService::setModelAgentToolAdmission(const ModelId& id, bool granted)
 {
     if (!granted) {
-        // Clearing needs no provider: a cloud, stale or malformed value is cleared the same way.
+        // Clearing needs no provider: a cloud, stale or malformed value is cleared the same way. Only the owner id is read (narrowly,
+        // never the whole row, which a damaged admission would make unreadable) to learn the model gate that covers the write; an
+        // unknown model opens nothing.
+        const auto owner = models_.findOwnerProviderId(id);
+        if (!owner.success()) {
+            return common::Result<void>::failure(*owner.error());
+        }
+        if (!owner.value().has_value()) {
+            return common::Result<void>::failure(error("model.not_found", "Model not found"));
+        }
+        std::optional<MutationScope> revokeScope;
+        if (const auto exhausted = openModelMutationScope(revokeScope, *owner.value())) {
+            return common::Result<void>::failure(*exhausted);
+        }
         return models_.revokeAgentToolAdmission(id);
     }
 
@@ -442,6 +480,11 @@ common::Result<void> ProviderCatalogService::setModelAgentToolAdmission(const Mo
     grant.expectedProviderKind = provider.kind;
     grant.expectedProviderBaseUrl = provider.baseUrl;
     grant.token = token.value();
+
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openModelMutationScope(scope, model.providerId)) {
+        return common::Result<void>::failure(*exhausted);
+    }
     return models_.grantAgentToolAdmission(grant);
 }
 
@@ -451,6 +494,10 @@ common::Result<void> ProviderCatalogService::setModelPriceDeclaration(const Mode
     if (!isKnownModelPriceDeclaration(declaration)) {
         return common::Result<void>::failure(error(kModelPriceDeclarationInvalidCode, modelPriceDeclarationInvalidMessage()));
     }
+    // The owner is the key of the model gate and an unknown model is refused here. ExplicitFree needs the whole model (the rates are
+    // checked); Unspecified is the recovery command that must also repair a row whose declaration column is damaged, so it learns the
+    // owner through the narrow read and never interprets the rest of the row.
+    ProviderId ownerProviderId;
     if (declaration == ModelPriceDeclaration::ExplicitFree) {
         const auto found = models_.findById(id);
         if (!found.success()) {
@@ -466,6 +513,20 @@ common::Result<void> ProviderCatalogService::setModelPriceDeclaration(const Mode
             return common::Result<void>::failure(error(kModelPriceConflictCode,
                 modelPriceDeclarationProblemMessage(ModelPriceDeclarationProblem::FreeWithNonZeroRate)));
         }
+        ownerProviderId = found.value()->providerId;
+    } else {
+        const auto owner = models_.findOwnerProviderId(id);
+        if (!owner.success()) {
+            return common::Result<void>::failure(*owner.error());
+        }
+        if (!owner.value().has_value()) {
+            return common::Result<void>::failure(error("model.not_found", "Model not found"));
+        }
+        ownerProviderId = *owner.value();
+    }
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openModelMutationScope(scope, ownerProviderId)) {
+        return common::Result<void>::failure(*exhausted);
     }
     return models_.setPriceDeclaration(id, declaration);
 }
@@ -483,6 +544,10 @@ common::Result<void> ProviderCatalogService::deleteModel(const ModelId& id)
         return common::Result<void>::failure(error(
             "model.default_cannot_be_deleted",
             "Select a different default model before deleting the current default"));
+    }
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openModelMutationScope(scope, found.value()->providerId)) {
+        return common::Result<void>::failure(*exhausted);
     }
     return models_.remove(id);
 }
@@ -507,6 +572,11 @@ common::Result<void> ProviderCatalogService::setDefaultModel(
             "model.disabled_cannot_be_default", "A disabled model cannot become the provider default"));
     }
 
+    // The owner is the verified one (found->providerId == providerId above).
+    std::optional<MutationScope> scope;
+    if (const auto exhausted = openModelMutationScope(scope, providerId)) {
+        return common::Result<void>::failure(*exhausted);
+    }
     return models_.setDefaultModel(providerId, modelId);
 }
 

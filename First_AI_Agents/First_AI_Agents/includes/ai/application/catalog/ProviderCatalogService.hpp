@@ -22,6 +22,15 @@ namespace ai::application {
  * repository, or to the OS credential store behind the service's back, is not seen by the gate. The class is therefore
  * neither copyable nor movable (the gate must outlive every scope).
  *
+ * R1-B/C 3b: a SECOND, independent ProviderConfigGate (modelConfigGate()) detects changes of MODEL records, keyed by the
+ * providerId of the model's owner. Every actual attempt to write the model catalog (createModel, updateModel, setModelEnabled,
+ * setModelAgentToolAdmission granted AND revoked, setModelPriceDeclaration, setDefaultModel, deleteModel) opens a MutationScope
+ * of that gate immediately before the repository write and closes it when the write call has returned, so the epoch changes
+ * also when the write is refused or fails. Input checks and the lookup of the owner happen BEFORE the scope opens; a request
+ * refused by them leaves the gate untouched. The two gates never touch each other: a model write does not change the provider
+ * gate, and a provider or credential write does not change the model gate. Like the provider gate this is a detector, not a
+ * lock, and it does not see a write made directly through a repository.
+ *
  * For "local" and "openai_compatible" a NEW or CHANGED address is validated and stored in canonical form
  * (parseProviderEndpoint, loopback policy); an address already stored keeps its exact bytes whenever the request does not
  * change the kind and the address bytes. "openai"/"anthropic" keep the old semantics: the given bytes are stored.
@@ -58,6 +67,11 @@ public:
     [[nodiscard]] std::optional<common::Error> openMutationScope(
         std::optional<MutationScope>& scope, const ProviderId& id);
 
+    // The model-record gate of this catalog (see the class comment), keyed by the owner's providerId. Independent of configGate().
+    // "model.config_gate_exhausted" is returned by a model write whose owner's range is exhausted: nothing was written.
+    [[nodiscard]] ProviderConfigGate& modelConfigGate() noexcept { return modelConfigGate_; }
+    [[nodiscard]] const ProviderConfigGate& modelConfigGate() const noexcept { return modelConfigGate_; }
+
     [[nodiscard]] common::Result<std::vector<Model>> listModels(
         std::optional<ProviderId> providerId = std::nullopt) const;
     [[nodiscard]] common::Result<std::optional<Model>> findModel(const ModelId& id) const;
@@ -77,7 +91,9 @@ public:
     // "model.not_found"/"provider.not_found", "agent_admission.not_applicable" (openai/anthropic), "agent_admission.identity_invalid"
     // (unknown kind, empty identity, an address the endpoint parser refuses) or "agent_admission.conflict" (the model or the provider
     // changed between the read and the write: the caller must review and try again; nothing is retried or substituted here).
-    // Never changes enabled, default, prices or identity and does not open the provider configuration gate (a model-only change).
+    // Never changes enabled, default, prices or identity and does not open the provider configuration gate (a model-only change; it
+    // opens the MODEL gate of the owner). Revoking reads only the OWNER id of the model (IModelRepository::findOwnerProviderId, never
+    // the whole row: a damaged admission must stay clearable) and never the provider; an unknown model is "model.not_found" and opens nothing.
     // Neither updateModel nor any provider mutation resets or sets this permission.
     common::Result<void> setModelAgentToolAdmission(const ModelId& id, bool granted);
 
@@ -86,8 +102,10 @@ public:
     // is refused with "model.price_conflicts_with_free_declaration" and nothing is written; the declaration is removed by this command).
     // ExplicitFree requires all ten rates to be zero: refused with the same code when the stored model has one, and the repository checks
     // it again atomically in the write itself. Unspecified is always allowed and leaves every rate as it is (the zero rates stay zero:
-    // the model is then "price not set", never silently priced). "model.not_found" for an unknown model. No provider is read and the
-    // provider configuration gate is not opened (a model-only change); admission (A1/A2) is never touched.
+    // the model is then "price not set", never silently priced). "model.not_found" for an unknown model (the owner is learned first, for the model gate:
+    // ExplicitFree reads the whole model to check the rates; Unspecified, the command that repairs a damaged declaration, reads only
+    // the owner id through findOwnerProviderId, so a row with an unknown spelling can still be reset). No provider is read and the provider configuration gate is not opened (a model-only
+    // change); admission (A1/A2) is never touched.
     common::Result<void> setModelPriceDeclaration(const ModelId& id, ModelPriceDeclaration declaration);
 
     // Requires modelId to belong to providerId and to be enabled before it
@@ -102,9 +120,15 @@ public:
     common::Result<void> deleteModel(const ModelId& id);
 
 private:
+    // Opens a scope of the MODEL gate for the owner provider; on exhaustion returns the error and leaves `scope` empty (nothing
+    // changed, the caller returns before the repository write). Same shape as openMutationScope.
+    [[nodiscard]] std::optional<common::Error> openModelMutationScope(
+        std::optional<MutationScope>& scope, const ProviderId& ownerProviderId);
+
     IProviderRepository& providers_;
     IModelRepository& models_;
     ProviderConfigGate configGate_;
+    ProviderConfigGate modelConfigGate_;
 };
 
 } // namespace ai::application

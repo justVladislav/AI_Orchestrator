@@ -66,19 +66,138 @@ struct Events {
     }
 };
 
+// R1-B/C 3b: a model repository that records every WRITE attempt and lets a test look at the gates while the write is running
+// (onWrite runs at the very start of each write call, before any refusal) or refuse every write (failWrite).
 struct FakeModels final : IModelRepository {
-    common::Result<Model> insert(Model) override { return common::Result<Model>::failure(makeError("fake.unused", "unused")); }
-    common::Result<Model> update(Model) override { return common::Result<Model>::failure(makeError("fake.unused", "unused")); }
-    [[nodiscard]] common::Result<std::optional<Model>> findById(const ModelId&) const override
+    Events* events {nullptr};
+    std::map<ModelId, Model> rows;
+    int insertCalls {0};
+    int updateCalls {0};
+    int setDefaultCalls {0};
+    int removeCalls {0};
+    int grantCalls {0};
+    int revokeCalls {0};
+    int priceCalls {0};
+    mutable int findCalls {0};
+    mutable int ownerCalls {0};   // the narrow owner read (the recovery commands use it, never findById)
+
+    std::function<void(const std::string&)> onWrite;
+    std::optional<common::Error> failWrite;   // every write attempt answers this error and stores nothing
+    std::optional<common::Error> failFind;    // the FULL read fails (a damaged row), the narrow owner read still works
+    std::optional<common::Error> failOwner;   // the narrow owner read fails
+
+    [[nodiscard]] int writeCalls() const
     {
-        return common::Result<std::optional<Model>>::ok(std::nullopt);
+        return insertCalls + updateCalls + setDefaultCalls + removeCalls + grantCalls + revokeCalls + priceCalls;
     }
-    [[nodiscard]] common::Result<std::vector<Model>> listAll(const std::optional<ProviderId>&) const override
+
+    void enter(const char* op)
     {
-        return common::Result<std::vector<Model>>::ok({});
+        if (events) events->add(op);
+        if (onWrite) onWrite(op);
     }
-    common::Result<void> setDefaultModel(const ProviderId&, const ModelId&) override { return common::Result<void>::ok(); }
-    common::Result<void> remove(const ModelId&) override { return common::Result<void>::ok(); }
+
+    common::Result<Model> insert(Model model) override
+    {
+        ++insertCalls;
+        enter("insert-model");
+        if (failWrite) return common::Result<Model>::failure(*failWrite);
+        model.agentToolAdmission.clear();
+        rows[model.id] = model;
+        return common::Result<Model>::ok(model);
+    }
+
+    common::Result<Model> update(Model model) override
+    {
+        ++updateCalls;
+        enter("update-model");
+        if (failWrite) return common::Result<Model>::failure(*failWrite);
+        const auto found = rows.find(model.id);
+        if (found == rows.end()) return common::Result<Model>::failure(makeError("model.not_found", "Model not found"));
+        model.agentToolAdmission = found->second.agentToolAdmission;
+        found->second = model;
+        return common::Result<Model>::ok(model);
+    }
+
+    [[nodiscard]] common::Result<std::optional<Model>> findById(const ModelId& id) const override
+    {
+        ++findCalls;
+        if (failFind) return common::Result<std::optional<Model>>::failure(*failFind);
+        const auto found = rows.find(id);
+        if (found == rows.end()) return common::Result<std::optional<Model>>::ok(std::nullopt);
+        return common::Result<std::optional<Model>>::ok(found->second);
+    }
+
+    [[nodiscard]] common::Result<std::optional<ProviderId>> findOwnerProviderId(const ModelId& id) const override
+    {
+        ++ownerCalls;
+        if (failOwner) return common::Result<std::optional<ProviderId>>::failure(*failOwner);
+        const auto found = rows.find(id);
+        if (found == rows.end()) return common::Result<std::optional<ProviderId>>::ok(std::nullopt);
+        return common::Result<std::optional<ProviderId>>::ok(std::optional<ProviderId>(found->second.providerId));
+    }
+
+    [[nodiscard]] common::Result<std::vector<Model>> listAll(const std::optional<ProviderId>& providerId) const override
+    {
+        std::vector<Model> all;
+        for (const auto& [id, row] : rows) {
+            if (!providerId.has_value() || row.providerId == *providerId) all.push_back(row);
+        }
+        return common::Result<std::vector<Model>>::ok(std::move(all));
+    }
+
+    common::Result<void> setDefaultModel(const ProviderId& providerId, const ModelId& modelId) override
+    {
+        ++setDefaultCalls;
+        enter("set-default-model");
+        if (failWrite) return common::Result<void>::failure(*failWrite);
+        for (auto& [id, row] : rows) {
+            if (row.providerId == providerId) row.isDefault = (id == modelId);
+        }
+        return common::Result<void>::ok();
+    }
+
+    common::Result<void> remove(const ModelId& id) override
+    {
+        ++removeCalls;
+        enter("remove-model");
+        if (failWrite) return common::Result<void>::failure(*failWrite);
+        rows.erase(id);
+        return common::Result<void>::ok();
+    }
+
+    common::Result<void> grantAgentToolAdmission(const AgentToolAdmissionGrant& grant) override
+    {
+        ++grantCalls;
+        enter("grant-admission");
+        if (failWrite) return common::Result<void>::failure(*failWrite);
+        const auto found = rows.find(grant.modelId);
+        if (found == rows.end()) return common::Result<void>::failure(makeError("model.not_found", "Model not found"));
+        found->second.agentToolAdmission = grant.token;
+        return common::Result<void>::ok();
+    }
+
+    common::Result<void> revokeAgentToolAdmission(const ModelId& id) override
+    {
+        ++revokeCalls;
+        enter("revoke-admission");
+        if (failWrite) return common::Result<void>::failure(*failWrite);
+        const auto found = rows.find(id);
+        if (found == rows.end()) return common::Result<void>::failure(makeError("model.not_found", "Model not found"));
+        found->second.agentToolAdmission.clear();
+        return common::Result<void>::ok();
+    }
+
+    common::Result<void> setPriceDeclaration(const ModelId& id, ModelPriceDeclaration declaration) override
+    {
+        ++priceCalls;
+        enter("set-price-declaration");
+        if (failWrite) return common::Result<void>::failure(*failWrite);
+        const auto found = rows.find(id);
+        if (found == rows.end()) return common::Result<void>::failure(makeError("model.not_found", "Model not found"));
+        found->second.priceDeclaration = declaration;
+        return common::Result<void>::ok();
+    }
 };
 
 struct FakeProviders final : IProviderRepository {
@@ -191,8 +310,28 @@ struct Env {
         , credentials(store, catalog)
     {
         providers.events = &events;
+        models.events = &events;
         store.events = &events;
     }
+
+    // Model rows are seeded through the fake (never through the service), so a test starts with idle gates.
+    Model seedModel(const std::string& id, const std::string& providerId, const std::string& apiModelId, bool enabled = true,
+        bool isDefault = false)
+    {
+        Model model;
+        model.id = id;
+        model.providerId = providerId;
+        model.apiModelId = apiModelId;
+        model.displayName = apiModelId;
+        model.enabled = enabled;
+        model.isDefault = isDefault;
+        model.createdAt = kT0;
+        model.updatedAt = kT0;
+        models.rows[id] = model;
+        return model;
+    }
+
+    [[nodiscard]] GateState modelGate(const ProviderId& id) const { return catalog.modelConfigGate().read(id); }
 
     // Legacy/direct rows are seeded through the fake (never through the now validating createProvider).
     Provider seed(const std::string& id, const std::string& kind, const std::string& baseUrl, bool enabled = true,
@@ -219,6 +358,13 @@ void expectGate(const Env& env, const ProviderId& id, std::uint64_t epoch, std::
     const GateState actual = env.gate(id);
     const GateState expected {epoch, mutating};
     check(actual == expected, what + ": expected " + show(expected) + ", got " + show(actual));
+}
+
+void expectModelGate(const Env& env, const ProviderId& id, std::uint64_t epoch, std::uint32_t mutating, const std::string& what)
+{
+    const GateState actual = env.modelGate(id);
+    const GateState expected {epoch, mutating};
+    check(actual == expected, what + ": model gate expected " + show(expected) + ", got " + show(actual));
 }
 
 [[nodiscard]] bool contains(const std::string& text, const std::string& part)
@@ -688,6 +834,400 @@ void testGateExhaustionIsRefusedBeforeAnySideEffect()
     expectGate(env, "full", 131074, 0, "outer + nested scopes added four to the epoch");
 }
 
+// ---- R1-B/C 3b: the model-record gate -------------------------------------------------------------------------------------------
+// A second, independent gate keyed by the OWNER's providerId. Every actual write attempt of the model catalog is inside a scope of it;
+// requests refused by an input check or the owner lookup never open one; a refused or failed write still moves the epoch.
+
+struct Outcome {
+    bool ok {false};
+    std::string code;
+};
+
+Outcome outcomeOf(const common::Result<void>& result)
+{
+    return {result.success(), result.success() ? std::string() : result.error()->code};
+}
+
+Outcome outcomeOf(const common::Result<ModelId>& result)
+{
+    return {result.success(), result.success() ? std::string() : result.error()->code};
+}
+
+// Provider "p" (local, owns md default, m1, m2, dis disabled, pm priced), "q" (owns qm), "c" (cloud, owns cm), and a model of a missing provider.
+void seedModelWorld(Env& env)
+{
+    env.seed("p", "local", "http://localhost:11434/v1");
+    env.seed("q", "local", "http://localhost:11434/v1");
+    env.seed("c", "openai", "https://api.openai.com/v1");
+    env.seedModel("md", "p", "md-api", true, true);
+    env.seedModel("m1", "p", "m1-api");
+    env.seedModel("m2", "p", "m2-api");
+    env.seedModel("dis", "p", "dis-api", false);
+    env.seedModel("pm", "p", "pm-api");
+    env.models.rows["pm"].inputPriceMicrosPerMillionTokens = 5;
+    env.seedModel("qm", "q", "qm-api");
+    env.seedModel("cm", "c", "cm-api");
+    env.seedModel("orphan", "ghost", "orphan-api");
+}
+
+struct ModelOp {
+    const char* name;
+    std::function<Outcome(Env&)> run;
+};
+
+// Each of the eight write commands, in a form that succeeds on the seeded world and stores/changes only what it must.
+std::vector<ModelOp> modelWriteOps()
+{
+    std::vector<ModelOp> ops;
+    ops.push_back({"createModel", [](Env& env) {
+        CreateModelRequest request;
+        request.providerId = "p";
+        request.apiModelId = "new-api";
+        return outcomeOf(env.catalog.createModel(request));
+    }});
+    ops.push_back({"updateModel", [](Env& env) {
+        UpdateModelRequest request;
+        request.id = "m1";
+        request.apiModelId = "m1-renamed";
+        return outcomeOf(env.catalog.updateModel(request));
+    }});
+    ops.push_back({"setModelEnabled", [](Env& env) { return outcomeOf(env.catalog.setModelEnabled("m1", false)); }});
+    ops.push_back({"grant admission", [](Env& env) { return outcomeOf(env.catalog.setModelAgentToolAdmission("m1", true)); }});
+    ops.push_back({"revoke admission", [](Env& env) { return outcomeOf(env.catalog.setModelAgentToolAdmission("m1", false)); }});
+    ops.push_back({"setModelPriceDeclaration", [](Env& env) {
+        return outcomeOf(env.catalog.setModelPriceDeclaration("m1", ModelPriceDeclaration::ExplicitFree));
+    }});
+    ops.push_back({"setDefaultModel", [](Env& env) { return outcomeOf(env.catalog.setDefaultModel("p", "m1")); }});
+    ops.push_back({"deleteModel", [](Env& env) { return outcomeOf(env.catalog.deleteModel("m2")); }});
+    return ops;
+}
+
+void testEveryModelWriteIsCoveredByTheModelGate()
+{
+    for (const auto& op : modelWriteOps()) {
+        Env env;
+        seedModelWorld(env);
+        const std::string who = std::string(op.name) + ": ";
+        expectModelGate(env, "p", 0, 0, who + "idle before");
+
+        bool called = false;
+        GateState modelInside;
+        GateState providerInside;
+        GateState otherModelInside;
+        env.models.onWrite = [&](const std::string&) {
+            called = true;
+            modelInside = env.modelGate("p");
+            providerInside = env.gate("p");
+            otherModelInside = env.modelGate("q");
+        };
+        const Outcome outcome = op.run(env);
+
+        check(outcome.ok, who + "succeeds, code '" + outcome.code + "'");
+        check(called && env.models.writeCalls() == 1, who + "exactly one repository write attempt");
+        check(modelInside == (GateState {1, 1}), who + "inside the write the owner's model gate is open: " + show(modelInside));
+        check(providerInside == (GateState {0, 0}), who + "the provider gate of the owner is untouched inside the write");
+        check(otherModelInside == (GateState {0, 0}), who + "another provider's model gate is untouched inside the write");
+        expectModelGate(env, "p", 2, 0, who + "closed after the write");
+        expectGate(env, "p", 0, 0, who + "the provider gate stayed idle");
+        expectModelGate(env, "q", 0, 0, who + "another provider's model gate stayed idle");
+    }
+}
+
+void testARefusedRepositoryWriteStillChangesTheEpochAndKeepsItsCode()
+{
+    const common::Error refusal = makeError("persistence.write_failed", "synthetic write failure");
+    for (const auto& op : modelWriteOps()) {
+        Env env;
+        seedModelWorld(env);
+        const std::string who = std::string(op.name) + " refused: ";
+        env.models.failWrite = refusal;
+        GateState inside;
+        env.models.onWrite = [&](const std::string&) { inside = env.modelGate("p"); };
+
+        const Outcome first = op.run(env);
+        check(!first.ok && first.code == "persistence.write_failed", who + "the repository's code is returned unchanged: '" + first.code + "'");
+        check(env.models.writeCalls() == 1, who + "one attempt");
+        check(inside == (GateState {1, 1}), who + "the scope was open during the attempt: " + show(inside));
+        expectModelGate(env, "p", 2, 0, who + "closed, and the epoch moved although nothing was stored");
+        expectGate(env, "p", 0, 0, who + "the provider gate is untouched");
+
+        const Outcome second = op.run(env);
+        check(!second.ok && env.models.writeCalls() == 2, who + "a repeated attempt is another attempt");
+        expectModelGate(env, "p", 4, 0, who + "every attempt adds to the epoch");
+    }
+
+    // The stored rows did not change either.
+    Env env;
+    seedModelWorld(env);
+    env.models.failWrite = refusal;
+    check(!env.catalog.setModelEnabled("m1", false).success() && env.models.rows.at("m1").enabled, "a refused disable leaves the model enabled");
+    check(!env.catalog.setDefaultModel("p", "m1").success() && env.models.rows.at("md").isDefault && !env.models.rows.at("m1").isDefault,
+        "a refused default change keeps the old default");
+    check(!env.catalog.deleteModel("m2").success() && env.models.rows.count("m2") == 1, "a refused delete keeps the row");
+
+    // The grant keeps its conflict code and still opens the scope.
+    Env conflict;
+    seedModelWorld(conflict);
+    conflict.models.failWrite = makeError("agent_admission.conflict", "changed meanwhile");
+    const auto grant = conflict.catalog.setModelAgentToolAdmission("m1", true);
+    check(!grant.success() && grant.error()->code == "agent_admission.conflict", "a grant conflict keeps its code");
+    expectModelGate(conflict, "p", 2, 0, "a grant conflict still moved the model gate");
+}
+
+void testRefusedRequestsNeverOpenTheModelGate()
+{
+    struct Refusal {
+        const char* name;
+        std::function<Outcome(Env&)> run;
+        const char* code;
+    };
+    const std::vector<Refusal> refusals = {
+        {"create: empty apiModelId", [](Env& env) { CreateModelRequest r; r.providerId = "p"; return outcomeOf(env.catalog.createModel(r)); },
+            "model.empty_api_model_id"},
+        {"create: unknown provider", [](Env& env) { CreateModelRequest r; r.providerId = "nobody"; r.apiModelId = "x"; return outcomeOf(env.catalog.createModel(r)); },
+            "provider.not_found"},
+        {"create: duplicate apiModelId", [](Env& env) { CreateModelRequest r; r.providerId = "p"; r.apiModelId = "m1-api"; return outcomeOf(env.catalog.createModel(r)); },
+            "model.duplicate_api_model_id"},
+        {"update: empty apiModelId", [](Env& env) { UpdateModelRequest r; r.id = "m1"; return outcomeOf(env.catalog.updateModel(r)); },
+            "model.empty_api_model_id"},
+        {"update: unknown model", [](Env& env) { UpdateModelRequest r; r.id = "nope"; r.apiModelId = "x"; return outcomeOf(env.catalog.updateModel(r)); },
+            "model.not_found"},
+        {"update: duplicate apiModelId", [](Env& env) { UpdateModelRequest r; r.id = "m2"; r.apiModelId = "m1-api"; return outcomeOf(env.catalog.updateModel(r)); },
+            "model.duplicate_api_model_id"},
+        {"enable: unknown model", [](Env& env) { return outcomeOf(env.catalog.setModelEnabled("nope", true)); }, "model.not_found"},
+        {"enable: disabling the default", [](Env& env) { return outcomeOf(env.catalog.setModelEnabled("md", false)); },
+            "model.default_must_stay_enabled"},
+        {"grant: unknown model", [](Env& env) { return outcomeOf(env.catalog.setModelAgentToolAdmission("nope", true)); }, "model.not_found"},
+        {"grant: the owner provider is missing", [](Env& env) { return outcomeOf(env.catalog.setModelAgentToolAdmission("orphan", true)); },
+            "provider.not_found"},
+        {"grant: a cloud provider", [](Env& env) { return outcomeOf(env.catalog.setModelAgentToolAdmission("cm", true)); },
+            "agent_admission.not_applicable"},
+        {"revoke: unknown model", [](Env& env) { return outcomeOf(env.catalog.setModelAgentToolAdmission("nope", false)); }, "model.not_found"},
+        {"price: an unknown enum value", [](Env& env) {
+             return outcomeOf(env.catalog.setModelPriceDeclaration("m1", static_cast<ModelPriceDeclaration>(77)));
+         }, "model.price_declaration_invalid"},
+        {"price: unknown model (unspecified)", [](Env& env) { return outcomeOf(env.catalog.setModelPriceDeclaration("nope", ModelPriceDeclaration::Unspecified)); },
+            "model.not_found"},
+        {"price: unknown model (free)", [](Env& env) { return outcomeOf(env.catalog.setModelPriceDeclaration("nope", ModelPriceDeclaration::ExplicitFree)); },
+            "model.not_found"},
+        {"price: free over a priced model", [](Env& env) { return outcomeOf(env.catalog.setModelPriceDeclaration("pm", ModelPriceDeclaration::ExplicitFree)); },
+            "model.price_conflicts_with_free_declaration"},
+        {"default: unknown model", [](Env& env) { return outcomeOf(env.catalog.setDefaultModel("p", "nope")); }, "model.not_found"},
+        {"default: another provider's model", [](Env& env) { return outcomeOf(env.catalog.setDefaultModel("q", "m1")); }, "model.provider_mismatch"},
+        {"default: a disabled model", [](Env& env) { return outcomeOf(env.catalog.setDefaultModel("p", "dis")); },
+            "model.disabled_cannot_be_default"},
+        {"delete: unknown model", [](Env& env) { return outcomeOf(env.catalog.deleteModel("nope")); }, "model.not_found"},
+        {"delete: the default", [](Env& env) { return outcomeOf(env.catalog.deleteModel("md")); }, "model.default_cannot_be_deleted"},
+    };
+    for (const auto& refusal : refusals) {
+        Env env;
+        seedModelWorld(env);
+        const Outcome outcome = refusal.run(env);
+        const std::string who = std::string(refusal.name) + ": ";
+        check(!outcome.ok && outcome.code == refusal.code, who + "the code is '" + refusal.code + "', got '" + outcome.code + "'");
+        check(env.models.writeCalls() == 0, who + "no repository write was attempted");
+        for (const char* owner : {"p", "q", "c", "ghost", "nobody"}) {
+            expectModelGate(env, owner, 0, 0, who + "no model scope for " + owner);
+            expectGate(env, owner, 0, 0, who + "no provider scope for " + owner);
+        }
+    }
+
+    // A failed full read of the model is decided before the scope, with the repository's own code. The two recovery commands (revoke,
+    // Unspecified) never use the full read, so they are not among the refused ones (see testTheRecoveryCommandsNeedOnlyTheOwnerRead).
+    Env env;
+    seedModelWorld(env);
+    env.models.failFind = makeError("persistence.read_failed", "synthetic read failure");
+    for (const auto& op : modelWriteOps()) {
+        const std::string name = op.name;
+        if (name == "createModel") continue;        // a create has no model to look up (its owner is the request's provider)
+        if (name == "revoke admission") continue;   // recovery command: the owner id only
+        const Outcome outcome = op.run(env);
+        check(!outcome.ok && outcome.code == "persistence.read_failed", name + ": an unreadable model is refused with the read code, got '" + outcome.code + "'");
+    }
+    check(env.models.writeCalls() == 0, "no write was attempted while the model could not be read");
+    expectModelGate(env, "p", 0, 0, "...and the model gate stayed idle");
+}
+
+// The two recovery commands - revoke of an admission and Unspecified of a price declaration - must still work on a row whose FULL read
+// fails (a damaged admission or price column): they learn the owner through the narrow read only.
+void testTheRecoveryCommandsNeedOnlyTheOwnerRead()
+{
+    Env env;
+    seedModelWorld(env);
+    env.models.failFind = makeError("persistence.invalid_data", "synthetic damaged row");
+    env.models.rows.at("m1").agentToolAdmission = "damaged";
+    env.models.rows.at("m1").priceDeclaration = ModelPriceDeclaration::ExplicitFree;
+
+    check(env.catalog.setModelAgentToolAdmission("m1", false).success(), "revoke works while the full read of the model fails");
+    check(env.models.rows.at("m1").agentToolAdmission.empty(), "...and cleared the value");
+    expectModelGate(env, "p", 2, 0, "revoke: only the model gate of the owner moved");
+    check(env.catalog.setModelPriceDeclaration("m1", ModelPriceDeclaration::Unspecified).success(),
+        "Unspecified works while the full read of the model fails");
+    check(env.models.rows.at("m1").priceDeclaration == ModelPriceDeclaration::Unspecified, "...and reset the declaration");
+    expectModelGate(env, "p", 4, 0, "Unspecified: only the model gate of the owner moved");
+    expectGate(env, "p", 0, 0, "the provider gate was never touched");
+    expectModelGate(env, "q", 0, 0, "another owner is untouched");
+    check(env.models.findCalls == 0 && env.models.ownerCalls == 2, "both used the narrow read only (no full read at all)");
+
+    // ExplicitFree keeps the full read and the rate check: it is refused with the damaged-row code, before any scope.
+    const auto freeResult = env.catalog.setModelPriceDeclaration("m1", ModelPriceDeclaration::ExplicitFree);
+    check(!freeResult.success() && freeResult.error()->code == "persistence.invalid_data", "ExplicitFree still needs the full read");
+    check(env.models.findCalls == 1, "...which it made once");
+    expectModelGate(env, "p", 4, 0, "...and opened nothing");
+
+    // The narrow read failing is refused before the scope, with its own code, for exactly these two commands.
+    env.models.failOwner = makeError("persistence.read_failed", "synthetic owner read failure");
+    const int writes = env.models.writeCalls();
+    const auto revoke = env.catalog.setModelAgentToolAdmission("m1", false);
+    check(!revoke.success() && revoke.error()->code == "persistence.read_failed", "revoke: an unreadable owner keeps the read code");
+    const auto reset = env.catalog.setModelPriceDeclaration("m1", ModelPriceDeclaration::Unspecified);
+    check(!reset.success() && reset.error()->code == "persistence.read_failed", "Unspecified: an unreadable owner keeps the read code");
+    check(env.models.writeCalls() == writes, "...with no write attempted");
+    expectModelGate(env, "p", 4, 0, "...and no scope opened");
+
+    // Unknown model through the narrow read: the same code as before.
+    env.models.failOwner.reset();
+    const auto missing = env.catalog.setModelAgentToolAdmission("nope", false);
+    check(!missing.success() && missing.error()->code == "model.not_found", "revoke of an unknown model: model.not_found");
+    const auto missingPrice = env.catalog.setModelPriceDeclaration("nope", ModelPriceDeclaration::Unspecified);
+    check(!missingPrice.success() && missingPrice.error()->code == "model.not_found", "Unspecified of an unknown model: model.not_found");
+    expectModelGate(env, "p", 4, 0, "...opening nothing");
+}
+
+void testRevokeAndRegrantOfTheSameAdmissionMoveTheEpoch()
+{
+    Env env;
+    seedModelWorld(env);
+    expectModelGate(env, "p", 0, 0, "start");
+
+    check(env.catalog.setModelAgentToolAdmission("m1", true).success(), "grant");
+    const std::string token = env.models.rows.at("m1").agentToolAdmission;
+    check(!token.empty(), "the grant stored a token");
+    expectModelGate(env, "p", 2, 0, "grant");
+
+    check(env.catalog.setModelAgentToolAdmission("m1", false).success(), "revoke");
+    check(env.models.rows.at("m1").agentToolAdmission.empty(), "the revoke cleared the token");
+    expectModelGate(env, "p", 4, 0, "revoke");
+
+    check(env.catalog.setModelAgentToolAdmission("m1", true).success(), "grant again");
+    check(env.models.rows.at("m1").agentToolAdmission == token, "the same stored identity gives the same admission");
+    expectModelGate(env, "p", 6, 0, "re-grant: the gate differs from the one read after the first grant although the token is equal");
+
+    check(env.catalog.setModelAgentToolAdmission("m1", true).success(), "granting what is already stored succeeds");
+    expectModelGate(env, "p", 8, 0, "an idempotent grant is still a write attempt");
+
+    check(env.catalog.setModelAgentToolAdmission("m1", false).success() && env.catalog.setModelAgentToolAdmission("m1", false).success(),
+        "revoking twice succeeds");
+    expectModelGate(env, "p", 12, 0, "each revoke is a write attempt, also when the value is already empty");
+    expectGate(env, "p", 0, 0, "the provider gate was never touched by admission");
+
+    // The revoke path needs no Provider record: it neither reads the provider nor depends on its state.
+    check(env.catalog.setModelAgentToolAdmission("m1", true).success(), "grant before the provider disappears");
+    const int providerReads = env.providers.findCalls;
+    env.providers.rows.erase("p");
+    check(env.catalog.setModelAgentToolAdmission("m1", false).success(), "revoke works without the provider row");
+    check(env.providers.findCalls == providerReads, "revoke did not read the provider");
+    check(env.models.rows.at("m1").agentToolAdmission.empty(), "...and cleared the token");
+    expectModelGate(env, "p", 16, 0, "grant and revoke added four more");
+
+    // An unreadable owner: the repository's code, no revoke attempt, no scope.
+    env.models.failOwner = makeError("persistence.read_failed", "synthetic read failure");
+    const auto unreadable = env.catalog.setModelAgentToolAdmission("m1", false);
+    check(!unreadable.success() && unreadable.error()->code == "persistence.read_failed", "revoke of an unreadable owner keeps the read code");
+    expectModelGate(env, "p", 16, 0, "...and opened nothing");
+}
+
+void testTheTwoGatesAndTheOwnersAreIndependent()
+{
+    Env env;
+    seedModelWorld(env);
+
+    check(env.catalog.setModelEnabled("m1", false).success(), "a model write of p");
+    expectModelGate(env, "p", 2, 0, "p model gate");
+    expectGate(env, "p", 0, 0, "p provider gate");
+    expectModelGate(env, "q", 0, 0, "q model gate");
+    expectGate(env, "q", 0, 0, "q provider gate");
+
+    check(env.catalog.setModelEnabled("qm", false).success(), "a model write of q");
+    expectModelGate(env, "q", 2, 0, "q model gate");
+    expectModelGate(env, "p", 2, 0, "p model gate is unchanged by a write of q");
+
+    check(env.credentials.setCredential("p", kSecret).success(), "a credential write of p");
+    const GateState providerAfterCredential = env.gate("p");
+    check(providerAfterCredential.epoch > 0 && providerAfterCredential.mutating == 0, "the credential write moved the provider gate");
+    expectModelGate(env, "p", 2, 0, "...and left the model gate alone");
+
+    check(env.catalog.setProviderEnabled("p", false).success(), "a provider write of p");
+    expectGate(env, "p", providerAfterCredential.epoch + 2, 0, "the provider write moved the provider gate by one scope");
+    expectModelGate(env, "p", 2, 0, "...and left the model gate alone");
+    expectGate(env, "q", 0, 0, "q provider gate is untouched");
+
+    // Open areas of one gate neither block nor change the other.
+    {
+        std::optional<MutationScope> providerScope;
+        check(!env.catalog.openMutationScope(providerScope, "p").has_value(), "a provider scope of p is open");
+        const GateState providerOpen = env.gate("p");
+        check(providerOpen.mutating == 1, "the provider gate shows one open scope");
+        check(env.catalog.setModelEnabled("m2", false).success(), "a model write inside an open provider scope");
+        check(env.gate("p") == providerOpen, "the provider gate did not move");
+        expectModelGate(env, "p", 4, 0, "the model gate moved by one scope");
+    }
+    {
+        std::optional<MutationScope> modelScope;
+        modelScope.emplace(env.catalog.modelConfigGate(), "p");
+        expectModelGate(env, "p", 5, 1, "a model scope of p is open");
+        const GateState before = env.gate("p");
+        check(env.catalog.setProviderEnabled("p", true).success(), "a provider write inside an open model scope");
+        expectGate(env, "p", before.epoch + 2, 0, "the provider gate moved by one scope");
+        expectModelGate(env, "p", 5, 1, "the open model scope is unchanged");
+    }
+    expectModelGate(env, "p", 6, 0, "the model scope closed");
+}
+
+void testModelGateExhaustionIsRefusedBeforeTheWriteAndOnlyForThatGate()
+{
+    {
+        Env env;
+        seedModelWorld(env);
+        std::vector<std::unique_ptr<MutationScope>> fill;
+        fill.reserve(65535);
+        for (int i = 0; i < 65535; ++i) fill.push_back(std::make_unique<MutationScope>(env.catalog.modelConfigGate(), "p"));
+        expectModelGate(env, "p", 65535, 65535, "the model gate of p is full");
+
+        for (const auto& op : modelWriteOps()) {
+            const Outcome outcome = op.run(env);
+            check(!outcome.ok && outcome.code == "model.config_gate_exhausted",
+                std::string(op.name) + ": model.config_gate_exhausted, got '" + outcome.code + "'");
+        }
+        check(env.models.writeCalls() == 0, "no repository write was attempted");
+        expectModelGate(env, "p", 65535, 65535, "the refusals changed nothing");
+        expectGate(env, "p", 0, 0, "the provider gate of p is untouched");
+
+        check(env.catalog.setProviderEnabled("p", false).success(), "the provider of p can still be written");
+        check(env.catalog.setModelEnabled("qm", false).success(), "another provider's models can still be written");
+        expectModelGate(env, "q", 2, 0, "q model gate");
+
+        fill.clear();
+        expectModelGate(env, "p", 131070, 0, "after the area is released the gate is idle");
+        check(env.catalog.setModelEnabled("m1", false).success(), "and the models of p work again");
+        expectModelGate(env, "p", 131072, 0, "one scope added two");
+    }
+    {
+        // The other way round: a full provider gate does not block model writes of that provider.
+        Env env;
+        seedModelWorld(env);
+        std::vector<std::unique_ptr<MutationScope>> fill;
+        fill.reserve(65535);
+        for (int i = 0; i < 65535; ++i) fill.push_back(std::make_unique<MutationScope>(env.catalog.configGate(), "p"));
+        expectGate(env, "p", 65535, 65535, "the provider gate of p is full");
+        check(env.catalog.setModelEnabled("m1", false).success(), "a model write of p works while its provider gate is full");
+        expectModelGate(env, "p", 2, 0, "the model gate moved");
+        const auto refused = env.catalog.setProviderEnabled("p", false);
+        check(!refused.success() && refused.error()->code == "provider.config_gate_exhausted", "the provider write keeps its own code");
+        expectGate(env, "p", 65535, 65535, "the provider gate is unchanged");
+    }
+}
+
 // ---- stale copies and the documented limit ------------------------------------------------------------------------------
 
 void testReferenceUpdateDoesNotOverwriteFreshFields()
@@ -732,6 +1272,10 @@ void testStaticContract()
     const ProviderCatalogService& readOnly = env.catalog;
     check(readOnly.configGate().read("nobody") == (GateState {2, 0}), "the const accessor reads the same gate");
     check(&readOnly.configGate() == &env.catalog.configGate(), "const and non-const accessors are the same gate");
+    // R1-B/C 3b: the model gate is a second object, with its own accessors; the credential service does not touch it.
+    check(&env.catalog.modelConfigGate() != &env.catalog.configGate(), "the model gate is not the provider gate");
+    check(&readOnly.modelConfigGate() == &env.catalog.modelConfigGate(), "const and non-const model-gate accessors are the same gate");
+    check(readOnly.modelConfigGate().read("nobody") == (GateState {0, 0}), "the credential service's scope is NOT visible on the model gate");
 }
 
 } // namespace
@@ -748,6 +1292,13 @@ int main()
         {"removeCredential", testRemoveCredential},
         {"credential failures keep their cause and close every scope", testCredentialFailuresKeepTheirCauseAndCloseEveryScope},
         {"gate exhaustion is refused before any side effect", testGateExhaustionIsRefusedBeforeAnySideEffect},
+        {"every model write is covered by the model gate", testEveryModelWriteIsCoveredByTheModelGate},
+        {"a refused repository write still changes the epoch and keeps its code", testARefusedRepositoryWriteStillChangesTheEpochAndKeepsItsCode},
+        {"refused requests never open the model gate", testRefusedRequestsNeverOpenTheModelGate},
+        {"the recovery commands need only the owner read", testTheRecoveryCommandsNeedOnlyTheOwnerRead},
+        {"revoke and re-grant of the same admission move the epoch", testRevokeAndRegrantOfTheSameAdmissionMoveTheEpoch},
+        {"the two gates and the owners are independent", testTheTwoGatesAndTheOwnersAreIndependent},
+        {"model gate exhaustion is refused before the write and only for that gate", testModelGateExhaustionIsRefusedBeforeTheWriteAndOnlyForThatGate},
         {"a reference update does not overwrite fresh fields", testReferenceUpdateDoesNotOverwriteFreshFields},
         {"an external store change is not seen by the gate", testExternalStoreChangeIsNotSeenByTheGate},
         {"static contract", testStaticContract},

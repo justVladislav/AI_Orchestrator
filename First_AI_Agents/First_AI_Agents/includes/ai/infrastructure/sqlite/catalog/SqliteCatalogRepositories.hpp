@@ -38,6 +38,10 @@ public:
         const application::ModelId& id) const override;
     [[nodiscard]] common::Result<std::vector<application::Model>> listAll(
         const std::optional<application::ProviderId>& providerId = std::nullopt) const override;
+    // R1-B/C 3b: SELECT provider_id FROM models WHERE id=? and nothing else, so a row with a damaged admission or price column still
+    // names its owner (findById would answer persistence.invalid_data for it).
+    [[nodiscard]] common::Result<std::optional<application::ProviderId>> findOwnerProviderId(
+        const application::ModelId& id) const override;
     common::Result<void> setDefaultModel(
         const application::ProviderId& providerId,
         const application::ModelId& modelId) override;

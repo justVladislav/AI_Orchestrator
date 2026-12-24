@@ -732,6 +732,57 @@ void testACorruptStoredValueFailsTheReadInsteadOfBecomingAnything()
     require(codeOf(executions.findExecution("x1")) == "persistence.invalid_data", "an unknown ledger spelling fails the read");
 }
 
+// R1-B/C 3b regression: an unknown price spelling makes the WHOLE model unreadable (findById answers persistence.invalid_data), yet the owner is
+// still named by the narrow read, so Unspecified can open the owner's model gate and reset the value. ExplicitFree keeps the full read.
+// Only the model gate of that owner moves.
+void testUnspecifiedResetsAnUnknownDeclarationThroughTheOwnerReadAndMovesOnlyTheModelGate()
+{
+    TempDir temp;
+    const auto opened = SqliteDatabase::open(temp.database);
+    require(opened.success(), "open");
+    {
+        Raw raw(temp.database);
+        insertProviderRaw(raw);
+        require(raw.exec("INSERT INTO providers(id,name,kind,base_url,enabled,credential_reference,created_at_ms,updated_at_ms) VALUES"
+                         "('other','O','local','http://127.0.0.1:11435/v1',1,NULL,1000,1001);").empty(), "a second owner");
+        insertZeroModelRaw(raw, "m-bad");
+        // a database written by anything else: the CHECKs are switched off for this raw connection only
+        require(raw.exec("PRAGMA ignore_check_constraints=ON;").empty(), "switch the checks off for the corrupting connection");
+        require(raw.exec("UPDATE models SET price_declaration='FREE' WHERE id='m-bad';").empty(), "corrupt the spelling");
+    }
+    SqliteProviderRepository providers(opened.value());
+    SqliteModelRepository models(opened.value());
+    app::ProviderCatalogService service(providers, models);
+
+    require(codeOf(models.findById("m-bad")) == "persistence.invalid_data", "the full read of the damaged model fails");
+    const auto owner = must(models.findOwnerProviderId("m-bad"), "the narrow owner read");
+    require(owner.has_value() && *owner == "p", "...yet the owner is named");
+    require(!must(models.findOwnerProviderId("no-such-model"), "owner of an unknown model").has_value(), "an unknown model has no owner");
+
+    // ExplicitFree checks the rates, so it keeps the full read: refused with the damaged-row code, and it opens nothing.
+    require(codeOf(service.setModelPriceDeclaration("m-bad", app::ModelPriceDeclaration::ExplicitFree)) == "persistence.invalid_data",
+        "ExplicitFree still needs the full read");
+    require(service.modelConfigGate().read("p") == (app::GateState {0, 0}), "...and opened no scope");
+
+    const app::GateState modelBefore = service.modelConfigGate().read("p");
+    const app::GateState providerBefore = service.configGate().read("p");
+    const app::GateState otherModelBefore = service.modelConfigGate().read("other");
+    const app::GateState otherProviderBefore = service.configGate().read("other");
+
+    mustVoid(service.setModelPriceDeclaration("m-bad", app::ModelPriceDeclaration::Unspecified), "reset the unknown declaration");
+
+    require(service.modelConfigGate().read("p") == (app::GateState {modelBefore.epoch + 2, 0}),
+        "only the model gate of the owner moved, by exactly one scope");
+    require(service.configGate().read("p") == providerBefore, "the provider gate of the owner did not move");
+    require(service.modelConfigGate().read("other") == otherModelBefore, "the model gate of another owner did not move");
+    require(service.configGate().read("other") == otherProviderBefore, "the provider gate of another owner did not move");
+    const auto read = must(models.findById("m-bad"), "the full read passes again");
+    require(read.has_value() && read->priceDeclaration == app::ModelPriceDeclaration::Unspecified, "the declaration is Unspecified now");
+    require(read->apiModelId == "api-m-bad" && read->inputPriceMicrosPerMillionTokens == 0 && read->enabled
+            && read->updatedAt == std::chrono::system_clock::time_point(std::chrono::milliseconds(1101)),
+        "nothing else of the row changed, not even its update time");
+}
+
 void testTheLedgerMarkerIsPersistedAndSurvivesReopen()
 {
     TempDir temp;
@@ -1027,6 +1078,8 @@ int main()
     run("an unknown declaration never clears a free model", testAnUnknownDeclarationNeverClearsAFreeModelInSqlite);
     run("an unknown finish marker leaves the SQLite row untouched", testAnUnknownFinishMarkerLeavesTheSqliteRowUntouched);
     run("a corrupt stored value fails the read", testACorruptStoredValueFailsTheReadInsteadOfBecomingAnything);
+    run("Unspecified repairs an unknown declaration through the owner read, only the model gate moves",
+        testUnspecifiedResetsAnUnknownDeclarationThroughTheOwnerReadAndMovesOnlyTheModelGate);
     run("the ledger marker is persisted and survives reopen", testTheLedgerMarkerIsPersistedAndSurvivesReopen);
     run("a chat turn prices from its snapshot; history protected both ways", testAChatTurnPricesFromItsSnapshotAndTheHistoryIsProtectedInBothDirections);
     run("a malformed usage on a free chat model stays unknown", testFreeChatTurnWithLongContextAndGapStaysHonest);
