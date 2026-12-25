@@ -1,6 +1,7 @@
 #include <ai/ui/BackendBridge.hpp>
 
 #include <ai/ui/LocalRequestLimitController.hpp>
+#include <ai/ui/RoleLoopProbeController.hpp>
 
 #include <QCoreApplication>
 #include <QStandardPaths>
@@ -126,6 +127,9 @@ BackendBridge::BackendBridge(const QString& databasePathOverride,
     , localRequestLimitController_(std::make_unique<LocalRequestLimitController>(
           runtime_.localRequestLimitService(), runtime_.providerCatalogService(),
           [&runtime = runtime_](const std::string& resourceKey) { return runtime.localRequestSlotSnapshot(resourceKey); }, this))
+    // R1-B/C 4b: the runtime's SAME catalog and admission-checking session factory; the controller writes nothing and starts no timer.
+    , roleLoopProbeController_(std::make_unique<RoleLoopProbeController>(
+          runtime_.providerCatalogService(), runtime_.agentSessionFactory(), this))
     , taskController_(runtime_.taskService(), this)
     , runController_(runtime_.orchestrationService(), runtime_.artifactService(),
           runtime_.providerCatalogService(),
@@ -230,6 +234,8 @@ BackendBridge::BackendBridge(const QString& databasePathOverride,
     // reloads the service and never writes a limit.
     connect(&providerCatalogController_, &ProviderCatalogController::catalogChanged,
             localRequestLimitController_.get(), &LocalRequestLimitController::notifyCatalogChanged);
+    // R1-B/C 4b: an accepted Run never waits for a role check: the check is only asked to stop (non-blocking).
+    connect(&runController_, &RunController::runAccepted, roleLoopProbeController_.get(), [this](const QString&) { roleLoopProbeController_->cancelAll(); });
     connect(&executionProfileController_, &ExecutionProfileController::profilesChanged,
             &settingsController_, &SettingsController::refresh);
     // PC-3C: Drafts written by the Prompt Workshop appear in the Drafts list without a restart. Only a create that
@@ -339,6 +345,10 @@ ProviderAddressAdvisor& BackendBridge::providerAddressAdvisor() noexcept
 LocalRequestLimitController& BackendBridge::localRequestLimitController() noexcept
 {
     return *localRequestLimitController_;
+}
+RoleLoopProbeController& BackendBridge::roleLoopProbeController() noexcept
+{
+    return *roleLoopProbeController_;
 }
 ChatController& BackendBridge::chatController() noexcept { return chatController_; }
 ExecutionAnalyticsController& BackendBridge::executionAnalyticsController() noexcept

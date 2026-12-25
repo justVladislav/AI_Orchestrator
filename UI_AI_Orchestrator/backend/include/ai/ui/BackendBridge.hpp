@@ -37,6 +37,8 @@
 
 // P2-2: only a pointer is held here, so the full definition is not needed by every file that includes this header (see ~BackendBridge).
 class LocalRequestLimitController;
+// R1-B/C 4b: heap-owned and forward-declared like the controller above (see ~BackendBridge).
+class RoleLoopProbeController;
 
 /**
  * Thin Qt adapter and the only root object injected into QML.
@@ -160,6 +162,8 @@ public:
     [[nodiscard]] ProviderAddressAdvisor& providerAddressAdvisor() noexcept;
     // Needs <ai/ui/LocalRequestLimitController.hpp> in the caller (only a forward declaration is visible here).
     [[nodiscard]] LocalRequestLimitController& localRequestLimitController() noexcept;
+    // Needs <ai/ui/RoleLoopProbeController.hpp> in the caller (only a forward declaration is visible here).
+    [[nodiscard]] RoleLoopProbeController& roleLoopProbeController() noexcept;
     [[nodiscard]] ChatController& chatController() noexcept;
     [[nodiscard]] ExecutionAnalyticsController& executionAnalyticsController() noexcept;
     [[nodiscard]] ProjectCostController& projectCostController() noexcept;
@@ -258,6 +262,10 @@ private:
     // LocalRequestLimitService / ProviderCatalogService and a reader of the runtime's request queue; declared after runtime_, so it is
     // destroyed before them. No thread, no timer, no network. Always created (also when storage is unavailable).
     std::unique_ptr<LocalRequestLimitController> localRequestLimitController_;
+    // R1-B/C 4b: heap-owned like the controllers above (BackendBridge is stack-layout sensitive). Holds NON-OWNING references to the runtime's
+    // catalog and agent session factory and one worker; declared after runtime_ and the catalog, so it is destroyed - its tickets cancelled and
+    // its one running call awaited - before either of them. A Run start cancels its checks (non-blocking).
+    std::unique_ptr<RoleLoopProbeController> roleLoopProbeController_;
     TaskController taskController_;
     RunController runController_;
 };

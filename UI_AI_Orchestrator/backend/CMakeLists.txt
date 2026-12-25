@@ -18,6 +18,7 @@ qt_add_library(AIOrchestrator_Backend STATIC
     src/ProviderModelBrowser.cpp
     src/ProviderAddressAdvisor.cpp
     src/LocalRequestLimitController.cpp
+    src/RoleLoopProbeController.cpp
     src/ProviderListModel.cpp
     src/ModelAgentAdmissionProjection.cpp
     src/ModelContextDeclarationProjection.cpp
@@ -73,6 +74,7 @@ qt_add_library(AIOrchestrator_Backend STATIC
     include/ai/ui/ProviderModelBrowser.hpp
     include/ai/ui/ProviderAddressAdvisor.hpp
     include/ai/ui/LocalRequestLimitController.hpp
+    include/ai/ui/RoleLoopProbeController.hpp
     include/ai/ui/ProviderListModel.hpp
     include/ai/ui/ModelAgentAdmissionProjection.hpp
     include/ai/ui/ModelContextDeclarationProjection.hpp
@@ -328,6 +330,38 @@ add_custom_command(TARGET AIOrchestrator_FollowUpPlanController_tests POST_BUILD
 add_test(
     NAME AIOrchestrator_FollowUpPlanController_tests
     COMMAND AIOrchestrator_FollowUpPlanController_tests
+)
+
+# R1-B/C 4b: the Qt boundary of the explicit role-loop check (RoleLoopProbeController): the projected maps, one worker at a time with the newest
+# ticket winning, the non-blocking cancelAll, the destructor that waits for the running call, and the wiring on a real BackendBridge.
+# Headless (QCoreApplication and the event loop only). The session factory is a fake that refuses or blocks: no network, no credential store,
+# no real model. The Backend itself is proven by RoleLoopProbeRunner_tests / RoleLoopProbeStore_tests.
+add_executable(AIOrchestrator_RoleLoopProbeController_tests
+    tests/RoleLoopProbeControllerTests.cpp
+)
+set_target_properties(AIOrchestrator_RoleLoopProbeController_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/role-loop-probe-tests"
+)
+target_compile_features(AIOrchestrator_RoleLoopProbeController_tests PRIVATE cxx_std_20)
+target_link_libraries(AIOrchestrator_RoleLoopProbeController_tests
+    PRIVATE
+        AIOrchestrator_Backend
+        Qt6::Core
+)
+add_custom_command(TARGET AIOrchestrator_RoleLoopProbeController_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Core>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_RoleLoopProbeController_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Gui>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_RoleLoopProbeController_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Qt6::Concurrent>"
+        "$<TARGET_FILE_DIR:AIOrchestrator_RoleLoopProbeController_tests>"
+)
+add_test(
+    NAME AIOrchestrator_RoleLoopProbeController_tests
+    COMMAND AIOrchestrator_RoleLoopProbeController_tests
 )
 
 # L1-5c: the Qt adapter of the connection check (ProviderConnectionController) and its bridge wiring. Headless: QCoreApplication and the
