@@ -2,6 +2,7 @@
 
 #include "ai/application/providers/RoleLoopProbeRunner.hpp"
 
+#include <atomic>
 #include <mutex>
 #include <chrono>
 #include <cstdint>
@@ -97,6 +98,11 @@ public:
     [[nodiscard]] Reason accept() noexcept override;
     [[nodiscard]] bool accepted() const noexcept;
 
+    // Ends the watchdog NOW, independent of the lifetime of this object: deregisters the external-stop forwarding and disarms the timer (the
+    // watchdog thread is joined; no callback runs afterwards). Idempotent; the destructor does the same. The decision itself (check(), accept())
+    // keeps working from the clock and the latched state; only the signals stop. Not to be called from inside a timer or stop callback.
+    void end() noexcept;
+
     [[nodiscard]] std::chrono::steady_clock::time_point deadline() const noexcept { return deadline_; }
     [[nodiscard]] bool watchdogRunning() const noexcept { return watchdogRunning_; }
 
@@ -119,6 +125,7 @@ private:
     // 0 none, 1 Cancelled, 2 TimedOut, 3 accepted (the run's end was taken over, see accept()): written once, under mutex_.
     std::uint8_t latched_ {0};
     bool watchdogRunning_ {false};
+    std::atomic<bool> ended_ {false};
     std::optional<std::stop_callback<std::function<void()>>> externalCallback_;   // last: destroyed first
 };
 

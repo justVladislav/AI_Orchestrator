@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/application/catalog/ProviderCatalogService.hpp"
+#include "ai/application/providers/ProviderConfigGate.hpp"
 #include "ai/application/providers/RoleLoopProbeScenario.hpp"
 #include "ai/models/TokenUsage.hpp"
 #include "ai/providers/IProviderAgentSession.hpp"
@@ -79,6 +80,17 @@ public:
     [[nodiscard]] virtual Reason accept() noexcept = 0;
 };
 
+// The two gate words of one provider id (the provider record and its model records), taken together.
+struct RoleLoopProbeGateSnapshot {
+    GateState provider;
+    GateState model;
+};
+
+[[nodiscard]] RoleLoopProbeGateSnapshot takeRoleLoopProbeGates(const ProviderCatalogService& catalog, const ProviderId& providerId);
+
+// Unchanged means: nothing is being mutated now and neither epoch moved since `before` (a scope that opened and closed moved it).
+[[nodiscard]] bool roleLoopProbeGatesUnchanged(const RoleLoopProbeGateSnapshot& before, const RoleLoopProbeGateSnapshot& now) noexcept;
+
 enum class RoleLoopProbeOutcome : std::uint8_t {
     Verified,           // both replies as agreed, schema-valid, no stop, both gates unchanged
     NotStarted,         // refused before any turn was attempted (bad request, busy gate, unusable provider or model, factory refusal)
@@ -150,8 +162,14 @@ public:
 
     // Synchronous; at most two session turns, one session. Never throws for a provider, catalog or session condition.
     // `interruption` (optional, must outlive the call) decides stop and time; without one the run only knows its stop token.
+    // `expectedGates` (optional, must outlive the call): the gate words a caller took when it ACCEPTED the request (RoleLoopProbeCoordinator). The
+    // runner compares them with its own first reading BEFORE it reads the catalog: any difference, or a mutation in progress, ends the run as
+    // ConfigChanged (code role_probe.config_changed) with nothing read, created or sent. From there on the run is anchored to exactly those epochs.
     [[nodiscard]] RoleLoopProbeResult run(
-        const RoleLoopProbeRequest& request, std::stop_token stopToken, IRoleLoopProbeInterruption* interruption = nullptr);
+        const RoleLoopProbeRequest& request,
+        std::stop_token stopToken,
+        IRoleLoopProbeInterruption* interruption = nullptr,
+        const RoleLoopProbeGateSnapshot* expectedGates = nullptr);
 
 private:
     const ProviderCatalogService& catalog_;

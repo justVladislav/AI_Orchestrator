@@ -17,18 +17,11 @@ namespace {
 using Outcome = RoleLoopProbeOutcome;
 using TurnResult = common::Result<providers::ProviderAgentTurnResponse>;
 
-// The two gate words of one provider id, taken together.
-struct GateSnapshot {
-    GateState provider;
-    GateState model;
-};
+using GateSnapshot = RoleLoopProbeGateSnapshot;
 
 GateSnapshot takeSnapshot(const ProviderCatalogService& catalog, const ProviderId& providerId)
 {
-    GateSnapshot snapshot;
-    snapshot.provider = catalog.configGate().read(providerId);
-    snapshot.model = catalog.modelConfigGate().read(providerId);
-    return snapshot;
+    return takeRoleLoopProbeGates(catalog, providerId);
 }
 
 bool isBusy(const GateSnapshot& snapshot) noexcept
@@ -36,10 +29,9 @@ bool isBusy(const GateSnapshot& snapshot) noexcept
     return snapshot.provider.mutating != 0 || snapshot.model.mutating != 0;
 }
 
-// Unchanged means: nothing is being mutated now and neither epoch moved since `before` (a scope that opened and closed moved it).
 bool isUnchanged(const GateSnapshot& before, const GateSnapshot& now) noexcept
 {
-    return !isBusy(now) && now.provider == before.provider && now.model == before.model;
+    return roleLoopProbeGatesUnchanged(before, now);
 }
 
 // A code that reaches a result is reduced to [a-z0-9._-] and bounded; anything else (or an empty text) becomes the fallback.
@@ -215,8 +207,25 @@ const std::vector<AgentToolCall>& callsOf(const providers::ProviderAgentTurnResp
 
 } // namespace
 
+RoleLoopProbeGateSnapshot takeRoleLoopProbeGates(const ProviderCatalogService& catalog, const ProviderId& providerId)
+{
+    RoleLoopProbeGateSnapshot snapshot;
+    snapshot.provider = catalog.configGate().read(providerId);
+    snapshot.model = catalog.modelConfigGate().read(providerId);
+    return snapshot;
+}
+
+bool roleLoopProbeGatesUnchanged(const RoleLoopProbeGateSnapshot& before, const RoleLoopProbeGateSnapshot& now) noexcept
+{
+    const bool busy = now.provider.mutating != 0 || now.model.mutating != 0;
+    return !busy && now.provider == before.provider && now.model == before.model;
+}
+
 RoleLoopProbeResult RoleLoopProbeRunner::run(
-    const RoleLoopProbeRequest& request, std::stop_token stopToken, IRoleLoopProbeInterruption* interruption)
+    const RoleLoopProbeRequest& request,
+    std::stop_token stopToken,
+    IRoleLoopProbeInterruption* interruption,
+    const RoleLoopProbeGateSnapshot* expectedGates)
 {
     ProbeRun run(catalog_, request.providerId, stopToken, interruption, request.role);
     RoleLoopProbeResult& result = run.result();
@@ -232,6 +241,9 @@ RoleLoopProbeResult RoleLoopProbeRunner::run(
 
     // 2. Both gates BEFORE the catalog is read.
     const GateSnapshot before = takeSnapshot(catalog_, request.providerId);
+    // A caller that accepted the request earlier (RoleLoopProbeCoordinator) names the epochs it saw: a difference, or a mutation in progress, means
+    // the check would describe another configuration. Nothing has been read from the catalog yet.
+    if (expectedGates != nullptr && !isUnchanged(*expectedGates, before)) return run.finish(Outcome::ConfigChanged, "role_probe.config_changed");
     if (isBusy(before)) return run.finish(Outcome::NotStarted, "role_probe.config_busy");
     run.arm(before);   // from here on every end re-checks the stop token and both gates (ProbeRun::finish)
 

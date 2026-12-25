@@ -120,6 +120,12 @@ RoleLoopProbeDeadline::RoleLoopProbeDeadline(std::stop_token external, RoleLoopP
 
 RoleLoopProbeDeadline::~RoleLoopProbeDeadline()
 {
+    end();
+}
+
+void RoleLoopProbeDeadline::end() noexcept
+{
+    if (ended_.exchange(true)) return;
     // The callback first (a running one is waited for; it only touches members that are still alive), then the timer.
     externalCallback_.reset();
     if (timer_) timer_->disarm();

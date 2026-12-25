@@ -207,8 +207,10 @@ set(APPLICATION_SOURCES
     sourceFiles/application/execution/TaskRouteResolver.cpp
     sourceFiles/application/execution/ExecutionOutputLimits.cpp
     sourceFiles/application/providers/RoleLoopProbeScenario.cpp
+    sourceFiles/application/providers/RoleLoopProbeCoordinator.cpp
     sourceFiles/application/providers/RoleLoopProbeDeadline.cpp
     sourceFiles/application/providers/RoleLoopProbeRunner.cpp
+    sourceFiles/application/providers/RoleLoopProbeStore.cpp
     sourceFiles/application/execution/LegacyRosterAdapter.cpp
     sourceFiles/application/execution/LegacyConversionRecord.cpp
     sourceFiles/application/execution/ManifestMemberUsage.cpp
@@ -1685,6 +1687,18 @@ if(AI_ORCHESTRATOR_BUILD_REAL_AGENT_SESSIONS)
     ai_orchestrator_configure_target(RoleLoopProbeDeadline_tests)
     add_test(NAME RoleLoopProbeDeadline_tests COMMAND RoleLoopProbeDeadline_tests)
     set_tests_properties(RoleLoopProbeDeadline_tests PROPERTIES TIMEOUT 120)
+
+    # R1-B/C 3d.2: the in-memory result store (freshness by both gates and the settings, generations, capacity, stale latch) and the ticket
+    # coordinator (newest request wins, one runner call at a time, deadline from the acceptance, late results dropped). Controlled barriers order
+    # the races; no network, no file system.
+    add_executable(RoleLoopProbeStore_tests
+        tests/Unit/RoleLoopProbeStoreTests.cpp
+    )
+    target_compile_features(RoleLoopProbeStore_tests PRIVATE cxx_std_20)
+    target_link_libraries(RoleLoopProbeStore_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(RoleLoopProbeStore_tests)
+    add_test(NAME RoleLoopProbeStore_tests COMMAND RoleLoopProbeStore_tests)
+    set_tests_properties(RoleLoopProbeStore_tests PROPERTIES TIMEOUT 120)
 
     # L4-c: the pure, bounded tool-argument validator against literal cases AND the REAL product schemas (default read-only ToolRegistry,
     # propose/verification/no-change/scope/diagnostic definitions, the Planner terminals and the draft schema, single and roster), which are
