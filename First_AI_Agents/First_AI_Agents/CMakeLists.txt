@@ -210,6 +210,7 @@ set(APPLICATION_SOURCES
     sourceFiles/application/providers/RoleLoopProbeCoordinator.cpp
     sourceFiles/application/providers/RoleLoopProbeDeadline.cpp
     sourceFiles/application/providers/RoleLoopProbeRunner.cpp
+    sourceFiles/application/providers/RoleLoopProbeService.cpp
     sourceFiles/application/providers/RoleLoopProbeStore.cpp
     sourceFiles/application/execution/LegacyRosterAdapter.cpp
     sourceFiles/application/execution/LegacyConversionRecord.cpp

@@ -8,13 +8,15 @@
 // declared tools and tool_choice of each turn, the exact call id and result content of the second request, final arguments that are built from that
 // very content, and that arguments with correct fields but without schemaVersion are refused by the adapter and never become "verified".
 //
-// No file, no real network, no OS credential store, no Qt, no sleeps and no threads. Non-ASCII text is not used.
+// The facade tests below reuse both fixtures. Its coordinator uses the production deadline watchdog.
+// No file, no real network, no OS credential store, no Qt and no sleeps. Non-ASCII text is not used.
 // Exit codes: 0 all passed, 1 a check failed, 3 an exception escaped.
 
 #include "ai/application/catalog/ProviderCatalogService.hpp"
 #include "ai/application/inmemory/InMemoryRepositories.hpp"
 #include "ai/application/providers/ProviderConfigGate.hpp"
 #include "ai/application/providers/RoleLoopProbeRunner.hpp"
+#include "ai/application/providers/RoleLoopProbeService.hpp"
 #include "ai/http/IHttpClient.hpp"
 #include "ai/providers/CompatibleToolSchemaPolicy.hpp"
 #include "ai/providers/ModelAdmittingAgentSessionFactory.hpp"
@@ -1399,6 +1401,101 @@ void partB()
     }
 }
 
+void facadeTicketTests()
+{
+    World world;
+    RoleLoopProbeService service(world.catalog.service, world.factory);
+    const RoleLoopProbeKey planner {world.catalog.localId, world.catalog.modelId, RoleLoopProbeRole::Planner};
+    const RoleLoopProbeKey worker {world.catalog.localId, world.catalog.modelId, RoleLoopProbeRole::Worker};
+    check(service.snapshot(planner).freshness == RoleLoopProbeFreshness::NotChecked && service.list().empty(),
+        "Facade: no result before a user request");
+
+    auto old = must(service.start(planner), "accept Planner");
+    const auto invalid = service.start({planner.providerId, {}, planner.role});
+    check(!invalid.success() && invalid.error()->code == "role_probe.target_invalid"
+            && service.snapshot(planner).generation == old.generation(),
+        "Facade: an incomplete selection does not supersede an accepted ticket");
+    check(service.snapshot(planner).freshness == RoleLoopProbeFreshness::Running && world.factory.calls == 0,
+        "Facade: acceptance alone does not create a session");
+    auto newer = must(service.start(worker), "accept Worker");
+    check(service.run(old).status == RoleLoopProbeRunStatus::Superseded
+            && service.snapshot(planner).freshness == RoleLoopProbeFreshness::NotChecked,
+        "Facade: the newest request supersedes and removes the old record");
+    check(service.cancel(newer) && service.run(newer).status == RoleLoopProbeRunStatus::Abandoned
+            && service.list().empty() && world.factory.calls == 0,
+        "Facade: cancelling the pending ticket leaves no result or session");
+
+    auto changed = must(service.start(planner), "accept before model change");
+    touchModel(world);
+    const auto stale = service.run(changed);
+    check(stale.status == RoleLoopProbeRunStatus::CompletedStale && stale.result.has_value()
+            && stale.result->outcome == RoleLoopProbeOutcome::ConfigChanged
+            && service.snapshot(planner).freshness == RoleLoopProbeFreshness::Stale && world.factory.calls == 0,
+        "Facade: a catalog edit after acceptance is found before session creation");
+
+    world.factory.failWith = common::Error {"provider.factory_refused", "private factory error"};
+    auto refused = must(service.start(planner), "accept before factory refusal");
+    const auto refusal = service.run(refused);
+    const auto view = service.snapshot(planner);
+    check(refusal.status == RoleLoopProbeRunStatus::Completed && refusal.result.has_value()
+            && refusal.result->outcome == RoleLoopProbeOutcome::NotStarted && view.result.has_value()
+            && view.result->code == "provider.factory_refused" && !view.verified() && world.state.begins == 0,
+        "Facade: factory refusal is visible without starting a turn");
+}
+
+void facadeProtocolTests()
+{
+    RealWorld world;
+    RoleLoopProbeService service(world.catalog.service, *world.factory);
+    std::string previousMarker;
+    for (const RoleLoopProbeRole role : kRoles) {
+        const RoleLoopProbeKey key {world.catalog.localId, world.catalog.modelId, role};
+        const auto firstIndex = world.http->requests.size();
+        world.scriptTwoTurns(role, true);
+        auto ticket = must(service.start(key), "accept facade protocol check");
+        check(world.http->requests.size() == firstIndex, "Facade: no HTTP until the ticket is run");
+        const auto report = service.run(ticket);
+        const auto view = service.snapshot(key);
+        check(report.status == RoleLoopProbeRunStatus::Completed && view.verified() && view.generation == ticket.generation()
+                && view.result.has_value() && view.result->turns[0].usage.has_value() && view.result->turns[1].usage.has_value(),
+            "Facade: the adapter's verified result and both usage reports are visible");
+        check(world.http->requests.size() == firstIndex + 2, "Facade: both roles use the two-turn adapter");
+        if (world.http->requests.size() != firstIndex + 2) return;
+        const auto& first = world.http->requests[firstIndex];
+        const auto& second = world.http->requests[firstIndex + 1];
+        const auto firstBody = json::parse(first.body);
+        const auto secondBody = json::parse(second.body);
+        const auto toolResult = json::parse(secondBody.at("messages").back().at("content").get<std::string>());
+        const auto content = toolResult.at("content").get<std::string>();
+        const auto marker = content.substr(kRoleLoopProbeContentPrefix.size());
+        check(content.starts_with(kRoleLoopProbeContentPrefix) && isValidRoleLoopProbeMarker(marker)
+                && marker != previousMarker && !has(first.body, marker),
+            "Facade: a new marker only enters the second request");
+        previousMarker = marker;
+        check(jeq(firstBody.at("model"), Catalog::kApiModel)
+                && firstBody.at("max_tokens").get<std::uint64_t>() == roleLoopProbeOutputCeiling(role, Catalog::kStoredMaxOutput),
+            "Facade: the stored model and the real role output limit reach the adapter");
+        const auto expectedTimeout = role == RoleLoopProbeRole::Planner ? std::chrono::milliseconds {60'000} : kRoleLoopProbeDeadline;
+        check(first.totalTimeout == expectedTimeout && second.totalTimeout == expectedTimeout,
+            "Facade: the Planner timeout and the capped Worker timeout reach both requests");
+    }
+
+    const auto views = service.list();
+    check(views.size() == 2 && views[0].verified() && views[1].verified()
+            && views[0].key.role != views[1].key.role,
+        "Facade: the list keeps both roles and resolves each role's current settings");
+
+    mustVoid(world.catalog.service.setModelAgentToolAdmission(world.catalog.modelId, false), "revoke admission");
+    check(service.snapshot({world.catalog.localId, world.catalog.modelId, RoleLoopProbeRole::Planner}).freshness == RoleLoopProbeFreshness::Stale,
+        "Facade: a saved admission edit makes the old result stale");
+    const RoleLoopProbeKey worker {world.catalog.localId, world.catalog.modelId, RoleLoopProbeRole::Worker};
+    auto denied = must(service.start(worker), "accept check without admission");
+    const auto refusal = service.run(denied);
+    check(refusal.status == RoleLoopProbeRunStatus::Completed && refusal.result.has_value()
+            && refusal.result->outcome == RoleLoopProbeOutcome::NotStarted && world.http->requests.size() == 4,
+        "Facade: the real admission factory refuses before HTTP");
+}
+
 } // namespace
 
 int main()
@@ -1406,6 +1503,8 @@ int main()
     try {
         partA();
         partB();
+        facadeTicketTests();
+        facadeProtocolTests();
     } catch (const std::exception& error) {
         std::cerr << "EXCEPTION: " << error.what() << '\n';
         return 3;
