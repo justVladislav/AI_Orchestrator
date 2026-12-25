@@ -139,6 +139,17 @@ OpenAICompatibleAgentSession::OpenAICompatibleAgentSession(
 {
 }
 
+bool OpenAICompatibleAgentSession::interrupted(const std::stop_token& stopToken) const noexcept
+{
+    if (stopToken.stop_requested()) return true;
+    if (!deadlineExpired_) return false;
+    try {
+        return deadlineExpired_();
+    } catch (...) {
+        return true;   // a broken barrier is read as "expired", like a broken cancellation probe in the transport
+    }
+}
+
 TurnResult OpenAICompatibleAgentSession::stopResponse(
     const models::TokenUsage& usage, TurnDispatch dispatch, bool usageExplicitlyReported)
 {
@@ -243,6 +254,7 @@ TurnResult OpenAICompatibleAgentSession::beginImpl(const ProviderAgentSessionReq
     maxTotalToolCalls_ = request.maxTotalToolCalls;
     maxToolCallsPerTurn_ = request.maxToolCallsPerTurn;
     turnTimeout_ = request.turnTimeout;
+    deadlineExpired_ = request.deadlineExpired;
     disallowParallelToolCalls_ = request.disallowParallelToolCalls;
     turnIndex_ = 0;
 
@@ -332,7 +344,7 @@ TurnResult OpenAICompatibleAgentSession::runTurn(
     if (!body.success()) return TurnResult::failure(*body.error());
 
     // ---- a stop before the request: nothing is sent -----------------------------------------------------------------------------------
-    if (stopToken.stop_requested()) return stopResponse({}, TurnDispatch::NotSent, false);
+    if (interrupted(stopToken)) return stopResponse({}, TurnDispatch::NotSent, false);
 
     http::HttpRequest request;
     request.url = url_;
@@ -342,7 +354,15 @@ TurnResult OpenAICompatibleAgentSession::runTurn(
     request.body = body.value();
     request.connectTimeout = std::min(kConnectLimit, turnTimeout_);
     request.totalTimeout = turnTimeout_;
-    request.cancellationRequested = [stop = stopToken] { return stop.stop_requested(); };
+    request.cancellationRequested = [stop = stopToken, expired = deadlineExpired_] {
+        if (stop.stop_requested()) return true;
+        if (!expired) return false;
+        try {
+            return expired();
+        } catch (...) {
+            return true;
+        }
+    };
     request.connectPolicy = http::ConnectPolicy::LoopbackOnly;
     request.useEnvironmentProxy = false;
     request.allowRetry = false;
@@ -374,7 +394,7 @@ TurnResult OpenAICompatibleAgentSession::runTurn(
         // inner transport was entered stays MaybeSent.
         const bool neverSent = response.transportFailure == http::TransportFailure::RefusedByPolicy || response.provesNotDispatched();
         if (neverSent) facts_.dispatch = TurnDispatch::NotSent;
-        if (stopToken.stop_requested()) {   // interrupted in flight: nothing usable arrived (usage of such a turn is not known)
+        if (interrupted(stopToken)) {   // interrupted in flight: nothing usable arrived (usage of such a turn is not known)
             return stopResponse({}, neverSent ? TurnDispatch::NotSent : TurnDispatch::MaybeSent, false);
         }
         state_ = State::Terminal;
@@ -433,7 +453,7 @@ TurnResult OpenAICompatibleAgentSession::runTurn(
     }
 
     // ---- a stop that arrived while the complete answer was already in hand: keep what was paid for, release no call -----------------
-    if (stopToken.stop_requested()) return stopResponse(turn.usage, TurnDispatch::MaybeSent, true);
+    if (interrupted(stopToken)) return stopResponse(turn.usage, TurnDispatch::MaybeSent, true);
 
     // ---- accepted: only now does the candidate become the history ---------------------------------------------------------------------------
     history_ = std::move(candidateHistory);

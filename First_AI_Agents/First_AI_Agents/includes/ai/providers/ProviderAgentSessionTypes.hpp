@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -292,6 +293,14 @@ struct ProviderAgentSessionRequest {
     // with agent_session.invalid_first_turn_policy before any request is
     // sent. std::nullopt (the default) leaves the first turn unrestricted.
     std::optional<NextTurnToolPolicy> firstTurnToolPolicy;
+
+    // R1-B/C 3d.1: an OPTIONAL absolute-time barrier of the caller (the role-loop probe's deadline). Empty (the default) changes nothing for
+    // any caller. When set, a session that supports it (the OpenAI-compatible adapter) treats "this returns true" exactly like a requested
+    // stop, in the same three places: before the request is sent (nothing is sent), in the transport's cancellation callback (so it is
+    // polled in the request queue, again after the slot was granted and before the inner transport is entered, and while waiting for the
+    // answer), and after a complete answer. It must be cheap, thread-safe, never throw and stay valid for the lifetime of the session; a
+    // throwing predicate is read as "expired". The other adapters ignore it.
+    std::function<bool()> deadlineExpired;
 };
 
 // L4-h A2: the identity a session is created FOR - the three catalog values of the beginSession() request that will follow (see

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -36,6 +37,9 @@ namespace ai::providers {
  *  - a stop before the request sends nothing; a stop after a COMPLETE valid answer yields StopRequested carrying that answer's
  *    usage and no calls; a stop that interrupted the transport carries nothing (usage of such a turn is not known - an open
  *    accounting item of the price/usage work, not something this adapter can prove);
+ *  - R1-B/C 3d.1: ProviderAgentSessionRequest::deadlineExpired (optional, copied at admission) is treated exactly like a requested stop in the pre-send
+ *    check, in the transport cancellation callback (request queue, after the slot was granted, while waiting) and after a complete answer. Empty by
+ *    default: every other caller behaves as before.
  *  - strictInputSchema=true is refused by default (CompatibleToolSchemaPolicy::PreserveStrictRequirements): provider-enforced strict
  *    schemas are not confirmed for these servers. L4-d: a caller may instead choose ValidateInApplication AT CONSTRUCTION. Then the same
  *    unchanged definitions are accepted, every declared schema must pass checkToolArgumentSchema at admission (any refusal: Idle, no
@@ -105,6 +109,9 @@ private:
         bool disableParallel,
         std::stop_token stopToken);
 
+    // A requested stop OR an expired caller barrier (deadlineExpired_, a throwing barrier counts as expired). Both mean the same thing here.
+    [[nodiscard]] bool interrupted(const std::stop_token& stopToken) const noexcept;
+
     common::Result<ProviderAgentTurnResponse> stopResponse(
         const models::TokenUsage& usage, TurnDispatch dispatch, bool usageExplicitlyReported);
 
@@ -133,6 +140,7 @@ private:
     std::size_t maxTotalToolCalls_ {0};
     std::size_t maxToolCallsPerTurn_ {0};
     std::chrono::milliseconds turnTimeout_ {0};
+    std::function<bool()> deadlineExpired_;   // R1-B/C 3d.1: the optional barrier of ProviderAgentSessionRequest::deadlineExpired (empty: none)
     bool disallowParallelToolCalls_ {false};
 
     // ---- accepted conversation ---------------------------------------------------------------------------------------------

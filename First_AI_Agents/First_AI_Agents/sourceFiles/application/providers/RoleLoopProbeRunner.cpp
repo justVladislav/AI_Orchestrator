@@ -53,17 +53,28 @@ std::string safeCode(const std::string& raw, const char* fallback)
     return raw;
 }
 
-// What the run knows while it goes. EVERY end goes through finish(). Once the gates were taken (arm()), finish() looks at the stop token and
-// at both gates once more, whatever the run was about to report: the facts of the turns (attempted, dispatch, usage, diagnostic, evaluations)
-// are already stored in the result by then, and only the final status is decided here. A stop outranks a moved gate, and both outrank any
-// other end (a refusal, a failed turn, a mismatch, even Verified), so an edit made while a failing turn was in flight is ConfigChanged, not
-// TurnFailed. The replaced end stays visible in overriddenOutcome / overriddenCode.
+// The end a run reported that was caused by the interruption itself (its own watchdog, its own barrier): never a refusal of the model, so it
+// is not recorded as a replaced end.
+bool isInterruptionArtifact(Outcome outcome, const std::string& code)
+{
+    return outcome == Outcome::Cancelled || (outcome == Outcome::TurnFailed && code == "provider.cancelled");
+}
+
+// What the run knows while it goes. EVERY end goes through finish(). finish() looks at the interruption (a stop or the deadline) and, once the
+// gates were taken (arm()), at both gates once more, whatever the run was about to report: the facts of the turns (attempted, dispatch, usage,
+// diagnostic, evaluations) are already stored in the result by then, and only the final status is decided here. The order is fixed: an
+// interruption outranks a moved gate, and both outrank any other end (a refusal, a failed turn, a mismatch, even Verified). Among
+// interruptions the injected decision is the only judge (it latches ONE reason, see IRoleLoopProbeInterruption); without one a requested
+// stop is Cancelled. The replaced end stays visible in overriddenOutcome / overriddenCode, except an end that the interruption itself
+// caused (isInterruptionArtifact) and except when an earlier replacement was already recorded.
 class ProbeRun {
 public:
-    ProbeRun(const ProviderCatalogService& catalog, ProviderId providerId, std::stop_token stopToken, RoleLoopProbeRole role)
+    ProbeRun(const ProviderCatalogService& catalog, ProviderId providerId, std::stop_token stopToken,
+        IRoleLoopProbeInterruption* interruption, RoleLoopProbeRole role)
         : catalog_(catalog)
         , providerId_(std::move(providerId))
         , stopToken_(std::move(stopToken))
+        , interruption_(interruption)
     {
         result_.role = role;
     }
@@ -73,23 +84,50 @@ public:
     // The gate states taken BEFORE the catalog was read, and not busy. From here on every end is checked against them.
     void arm(const GateSnapshot& before) { before_ = before; }
 
-    [[nodiscard]] bool stopRequested() const noexcept { return stopToken_.stop_requested(); }
+    // The decision NOW. The clock is read here, at every call: nothing relies on a watchdog having fired. A stop token that is set while the
+    // injected decision still says None is read as a stop (Cancelled) - the safe side.
+    [[nodiscard]] IRoleLoopProbeInterruption::Reason interruption() const noexcept
+    {
+        using Reason = IRoleLoopProbeInterruption::Reason;
+        if (interruption_ != nullptr) {
+            const Reason reason = interruption_->check();
+            if (reason != Reason::None) return reason;
+        }
+        return stopToken_.stop_requested() ? Reason::Cancelled : Reason::None;
+    }
+    [[nodiscard]] bool interrupted() const noexcept { return interruption() != IRoleLoopProbeInterruption::Reason::None; }
+
     [[nodiscard]] bool gatesMoved() const
     {
         return before_.has_value() && !isUnchanged(*before_, takeSnapshot(catalog_, providerId_));
     }
 
+    // The ONE point where an end is accepted. Order: (1) the interruption as it stands, (2) the two gates, (3) accept(): the interruption's
+    // own atomic step, which reads the clock and the external stop AGAIN after the gates were read and either latches a reason or latches
+    // "accepted", after which late signals are ignored. Whatever (3) answers decides: an interruption outranks a moved gate, and both outrank
+    // any other end, Verified included. Without an injected interruption only the stop token is left, read once more after the gates.
     RoleLoopProbeResult finish(Outcome outcome, std::string code = {})
     {
-        if (before_.has_value() && outcome != Outcome::Cancelled) {
-            const bool stopped = stopRequested();
-            const bool moved = !stopped && outcome != Outcome::ConfigChanged && gatesMoved();
-            if (stopped || moved) {
+        using Reason = IRoleLoopProbeInterruption::Reason;
+        const bool alreadyInterrupted = interruption() != Reason::None;
+        const bool moved = !alreadyInterrupted && before_.has_value() && outcome != Outcome::ConfigChanged && gatesMoved();
+
+        const Reason reason = interruption_ != nullptr
+            ? interruption_->accept()
+            : (stopToken_.stop_requested() ? Reason::Cancelled : Reason::None);
+
+        Outcome replacement = outcome;
+        if (reason == Reason::TimedOut) replacement = Outcome::TimedOut;
+        else if (reason == Reason::Cancelled) replacement = Outcome::Cancelled;
+        else if (moved) replacement = Outcome::ConfigChanged;
+
+        if (replacement != outcome) {
+            if (!result_.overriddenOutcome.has_value() && !isInterruptionArtifact(outcome, code)) {
                 result_.overriddenOutcome = outcome;
                 result_.overriddenCode = std::move(code);
-                outcome = stopped ? Outcome::Cancelled : Outcome::ConfigChanged;
-                code = stopped ? std::string {} : std::string("role_probe.config_changed");
             }
+            outcome = replacement;
+            code = replacement == Outcome::ConfigChanged ? std::string("role_probe.config_changed") : std::string {};
         }
         result_.outcome = outcome;
         result_.code = std::move(code);
@@ -100,6 +138,7 @@ private:
     const ProviderCatalogService& catalog_;
     ProviderId providerId_;
     std::stop_token stopToken_;
+    IRoleLoopProbeInterruption* interruption_;
     std::optional<GateSnapshot> before_;
     RoleLoopProbeResult result_;
 };
@@ -176,14 +215,15 @@ const std::vector<AgentToolCall>& callsOf(const providers::ProviderAgentTurnResp
 
 } // namespace
 
-RoleLoopProbeResult RoleLoopProbeRunner::run(const RoleLoopProbeRequest& request, std::stop_token stopToken)
+RoleLoopProbeResult RoleLoopProbeRunner::run(
+    const RoleLoopProbeRequest& request, std::stop_token stopToken, IRoleLoopProbeInterruption* interruption)
 {
-    ProbeRun run(catalog_, request.providerId, stopToken, request.role);
+    ProbeRun run(catalog_, request.providerId, stopToken, interruption, request.role);
     RoleLoopProbeResult& result = run.result();
     std::optional<RoleLoopProbeResult> ended;
 
     // 0. A stop before anything: nothing is read.
-    if (stopToken.stop_requested()) return run.finish(Outcome::Cancelled);
+    if (run.interrupted()) return run.finish(Outcome::Cancelled);
 
     // 1. The request itself, before the catalog.
     if (!isValidRoleLoopProbeMarker(request.marker)) return run.finish(Outcome::NotStarted, "role_probe.marker_invalid");
@@ -221,9 +261,16 @@ RoleLoopProbeResult RoleLoopProbeRunner::run(const RoleLoopProbeRequest& request
     plan.sessionRequest.modelId = model.id;
     plan.sessionRequest.apiModelId = model.apiModelId;
     result.requestedOutputTokens = plan.requestedOutputTokens;
+    // The barrier of the send itself: the session reads the same decision in the request queue, again after the slot was granted and before the
+    // inner transport is entered, and while it waits for the answer (ProviderAgentSessionRequest::deadlineExpired).
+    if (interruption != nullptr) {
+        plan.sessionRequest.deadlineExpired = [interruption] {
+            return interruption->check() != IRoleLoopProbeInterruption::Reason::None;
+        };
+    }
 
     // 4. The one session, bound by the factory to the stored identity. The factory decides the admission (see the header).
-    if (stopToken.stop_requested()) return run.finish(Outcome::Cancelled);
+    if (run.interrupted()) return run.finish(Outcome::Cancelled);
     auto created = factory_.createSession(
         request.providerId, provider.kind, providers::AgentSessionModelRef {request.providerId, model.id, model.apiModelId});
     if (!created.success()) return run.finish(Outcome::NotStarted, safeCode(created.error()->code, "role_probe.session_refused"));
@@ -232,7 +279,7 @@ RoleLoopProbeResult RoleLoopProbeRunner::run(const RoleLoopProbeRequest& request
     if (run.gatesMoved()) return run.finish(Outcome::ConfigChanged, "role_probe.config_changed");
 
     // 5. Turn 0.
-    if (stopToken.stop_requested()) return run.finish(Outcome::Cancelled);
+    if (run.interrupted()) return run.finish(Outcome::Cancelled);
     const auto first = driveTurn(*session, result.turns[0], run, ended, [&]() {
         return session->beginSession(plan.sessionRequest, stopToken);
     });
@@ -246,7 +293,7 @@ RoleLoopProbeResult RoleLoopProbeRunner::run(const RoleLoopProbeRequest& request
 
     // 6. The synthetic result, under the same call id, and the second turn.
     if (run.gatesMoved()) return run.finish(Outcome::ConfigChanged, "role_probe.config_changed");
-    if (stopToken.stop_requested()) return run.finish(Outcome::Cancelled);
+    if (run.interrupted()) return run.finish(Outcome::Cancelled);
     std::vector<AgentToolResult> results;
     results.push_back(makeRoleLoopProbeToolResult(plan, firstCalls.front()));
     const auto second = driveTurn(*session, result.turns[1], run, ended, [&]() {

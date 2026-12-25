@@ -207,6 +207,7 @@ set(APPLICATION_SOURCES
     sourceFiles/application/execution/TaskRouteResolver.cpp
     sourceFiles/application/execution/ExecutionOutputLimits.cpp
     sourceFiles/application/providers/RoleLoopProbeScenario.cpp
+    sourceFiles/application/providers/RoleLoopProbeDeadline.cpp
     sourceFiles/application/providers/RoleLoopProbeRunner.cpp
     sourceFiles/application/execution/LegacyRosterAdapter.cpp
     sourceFiles/application/execution/LegacyConversionRecord.cpp
@@ -1672,6 +1673,18 @@ if(AI_ORCHESTRATOR_BUILD_REAL_AGENT_SESSIONS)
     ai_orchestrator_configure_target(RoleLoopProbeRunner_tests)
     add_test(NAME RoleLoopProbeRunner_tests COMMAND RoleLoopProbeRunner_tests)
     set_tests_properties(RoleLoopProbeRunner_tests PROPERTIES TIMEOUT 120)
+
+    # R1-B/C 3d.1: the deadline / cancellation layer of the role-loop probe. Part D1 tests the layer with a manual clock and timer, D2 drives the
+    # runner with a fake session, D3 uses the REAL adapter behind the REAL admitting factory and a REAL request-slot registry (the barrier after the
+    # slot was granted), D4 is a short production smoke with the real clock and watchdog thread. No network, no file system.
+    add_executable(RoleLoopProbeDeadline_tests
+        tests/Unit/RoleLoopProbeDeadlineTests.cpp
+    )
+    target_compile_features(RoleLoopProbeDeadline_tests PRIVATE cxx_std_20)
+    target_link_libraries(RoleLoopProbeDeadline_tests PRIVATE AIOrchestrator::BackendRuntime AIOrchestrator::Application AIOrchestrator::Runtime)
+    ai_orchestrator_configure_target(RoleLoopProbeDeadline_tests)
+    add_test(NAME RoleLoopProbeDeadline_tests COMMAND RoleLoopProbeDeadline_tests)
+    set_tests_properties(RoleLoopProbeDeadline_tests PROPERTIES TIMEOUT 120)
 
     # L4-c: the pure, bounded tool-argument validator against literal cases AND the REAL product schemas (default read-only ToolRegistry,
     # propose/verification/no-change/scope/diagnostic definitions, the Planner terminals and the draft schema, single and roster), which are

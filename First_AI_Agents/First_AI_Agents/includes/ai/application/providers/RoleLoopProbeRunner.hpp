@@ -19,8 +19,10 @@ namespace ai::application {
  *
  * run() reads the stored provider and model, builds the plan, asks the factory for ONE session bound to that stored identity, sends the
  * two turns of the scenario through it and returns a bounded verdict. It writes nothing: no database row, no Run, no budget, no usage
- * record. It starts no thread and owns no clock: the deadline, the queue wait and the cancellation of a send that is already in flight
- * belong to step 3d; the stop_token is handed to the adapter UNCHANGED and is only checked here (before every turn and before the result).
+ * record. It starts no thread and owns no clock. Time is not its business: a caller that needs the 180 s deadline passes an
+ * IRoleLoopProbeInterruption (RoleLoopProbeDeadline.hpp, step 3d.1) whose decision is consulted before every turn and before the result,
+ * and whose barrier is also handed to the session (ProviderAgentSessionRequest::deadlineExpired), so a request that waits in the queue or
+ * is granted its slot late is never sent after the deadline. The stop_token is handed to the adapter UNCHANGED.
  *
  * ---- the dependency invariant (not checkable at run time, therefore stated here) ----------------------------------------------------
  * The factory MUST be the production ModelAdmittingAgentSessionFactory over a factory whose local / openai_compatible sessions are
@@ -53,10 +55,35 @@ namespace ai::application {
 
 inline constexpr std::size_t kRoleLoopProbeMaxCodeLength = 80;
 
+/**
+ * R1-B/C 3d.1: the ONE decision "does this run have to end now, and why" - consulted by the runner at every point where a stop is looked at
+ * (before the first read, before the session is created, before each turn, at every end) and, wrapped as a predicate, by the session at its
+ * send barrier. The implementation (RoleLoopProbeDeadline) owns the monotonic clock and the deadline; the runner knows neither.
+ *
+ * Contract: check() evaluates the clock NOW (a watchdog that is late changes nothing), is cheap, thread-safe and never throws. The first
+ * answer other than None is LATCHED: every later call returns the same reason, so one run never reports two reasons. A recorded external
+ * stop that happened strictly before the deadline is Cancelled; otherwise a reached deadline is TimedOut.
+ *
+ * accept() is the ONE point where the run's end is taken over, called by the runner once, after it has read the gates and decided its final
+ * status. It reads the clock and the external stop NOW and, in the same atomic step, either latches the reason (TimedOut / Cancelled; an
+ * earlier latched reason wins) or latches "accepted" and returns None. From then on every signal - a late watchdog, a late external stop, a
+ * clock that has since passed the deadline - is ignored: check() answers None and nothing may touch the result. So a run is reported
+ * Verified (or any non-interrupted end) only if no interruption was latched before the accepting step.
+ */
+class IRoleLoopProbeInterruption {
+public:
+    enum class Reason : std::uint8_t { None, Cancelled, TimedOut };
+
+    virtual ~IRoleLoopProbeInterruption() = default;
+    [[nodiscard]] virtual Reason check() noexcept = 0;
+    [[nodiscard]] virtual Reason accept() noexcept = 0;
+};
+
 enum class RoleLoopProbeOutcome : std::uint8_t {
     Verified,           // both replies as agreed, schema-valid, no stop, both gates unchanged
     NotStarted,         // refused before any turn was attempted (bad request, busy gate, unusable provider or model, factory refusal)
     ConfigChanged,      // a gate moved or is busy after the check began (outranks every other end except a stop)
+    TimedOut,           // the deadline (180 s from acceptance, queue wait included) was reached before the end was decided; see IRoleLoopProbeInterruption
     Cancelled,          // the stop token was set (before a turn, or during one); outranks every other end, a moved gate included
     TurnFailed,         // the session returned a failure for a turn (code; dispatch and diagnostic from the failed-turn facts)
     ProviderError,      // a valid reply whose finish reason is Error
@@ -122,7 +149,9 @@ public:
     RoleLoopProbeRunner& operator=(const RoleLoopProbeRunner&) = delete;
 
     // Synchronous; at most two session turns, one session. Never throws for a provider, catalog or session condition.
-    [[nodiscard]] RoleLoopProbeResult run(const RoleLoopProbeRequest& request, std::stop_token stopToken);
+    // `interruption` (optional, must outlive the call) decides stop and time; without one the run only knows its stop token.
+    [[nodiscard]] RoleLoopProbeResult run(
+        const RoleLoopProbeRequest& request, std::stop_token stopToken, IRoleLoopProbeInterruption* interruption = nullptr);
 
 private:
     const ProviderCatalogService& catalog_;
